@@ -1898,6 +1898,18 @@ fn build_capacity_facts_from_measurements(
         cache_capabilities,
         configured_total_token_ceiling: Some(u64::from(model_cfg.max_context_tokens)),
         configured_output_token_ceiling: Some(u64::from(config.server.max_tokens)),
+        // Raw session-admission bounds mirrored from the model config: the
+        // token cap `successor_fits_retention_token_cap` enforces, the cold
+        // prefill window, and whether a degraded PFlash bootstrap exists for
+        // oversized cold prompts. Published so clients can compact before
+        // crossing them.
+        kv_max_session_tokens: legacy_retained_tokens,
+        kv_max_suffix_prefill_tokens: u64::try_from(model_cfg.kv_max_suffix_prefill_tokens)
+            .map_err(|_| "suffix prefill window overflows u64".to_owned())?,
+        pflash_bootstrap_ready: model_cfg.prefill_drafter.is_some()
+            && model_cfg.prefill_compression != PrefillCompressionMode::Off,
+        prefill_threshold_tokens: u64::try_from(model_cfg.prefill_threshold)
+            .map_err(|_| "prefill threshold overflows u64".to_owned())?,
     })
 }
 

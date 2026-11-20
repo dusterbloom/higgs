@@ -841,6 +841,10 @@ mod tests {
             cache_capabilities: crate::capacity::CacheCapabilities::SIMPLE,
             configured_total_token_ceiling: Some(32768),
             configured_output_token_ceiling: Some(4096),
+            kv_max_session_tokens: 49152,
+            kv_max_suffix_prefill_tokens: 24576,
+            pflash_bootstrap_ready: false,
+            prefill_threshold_tokens: 0,
         }
     }
 

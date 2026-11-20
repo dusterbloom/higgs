@@ -22,6 +22,26 @@ fn log_path(profile: Option<&str>) -> std::path::PathBuf {
     config::log_path(profile)
 }
 
+/// Size at which the previous daemon log is rotated aside (kept as `.log.1`)
+/// instead of growing without bound.
+const LOG_ROTATE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Rotate the previous log aside once it reaches `rotate_bytes`, then open the
+/// log for append. This used to be `File::create` (truncate), which erased the
+/// previous run's log on every spawn: crash evidence had no server-side
+/// counterpart, because each restart wiped `higgs.log` before anyone could read
+/// it. Appending keeps exit signatures from the supervisor correlatable with
+/// the server-side trace that preceded them.
+fn open_log_with_rotation(path: &Path, rotate_bytes: u64) -> std::io::Result<fs::File> {
+    if fs::metadata(path).is_ok_and(|meta| meta.len() >= rotate_bytes) {
+        // Best-effort: a failed rotation must not block the daemon from starting.
+        let rotated = path.with_extension("log.1");
+        let _ = fs::remove_file(&rotated);
+        let _ = fs::rename(path, &rotated);
+    }
+    fs::OpenOptions::new().create(true).append(true).open(path)
+}
+
 static EXEC_CHILD_PID: AtomicI32 = AtomicI32::new(0);
 static EXEC_SIGINT_RECEIVED: AtomicBool = AtomicBool::new(false);
 const EVICTION_INTERVAL_SECS: u64 = 60;
@@ -562,8 +582,8 @@ pub fn detach(config_path: &Path, verbose: bool, profile: Option<&str>) {
         std::process::exit(1);
     }
 
-    let Ok(log) = fs::File::create(log_path(profile)) else {
-        eprintln!("failed to create log file");
+    let Ok(log) = open_log_with_rotation(&log_path(profile), LOG_ROTATE_BYTES) else {
+        eprintln!("failed to open log file");
         std::process::exit(1);
     };
     let Ok(log_err) = log.try_clone() else {
@@ -835,6 +855,30 @@ mod tests {
     fn log_path_profile_suffix() {
         with_temp_config_dir(|dir| {
             assert_eq!(log_path(Some("dev")), dir.join("higgs.dev.log"));
+        });
+    }
+
+    #[test]
+    fn log_open_appends_instead_of_truncating() {
+        with_temp_config_dir(|dir| {
+            let path = dir.join("higgs.log");
+            fs::write(&path, "first run\n").unwrap();
+            drop(open_log_with_rotation(&path, LOG_ROTATE_BYTES).unwrap());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "first run\n");
+        });
+    }
+
+    #[test]
+    fn log_rotates_once_past_threshold() {
+        with_temp_config_dir(|dir| {
+            let path = dir.join("higgs.log");
+            fs::write(&path, "0123456789").unwrap();
+            drop(open_log_with_rotation(&path, 8).unwrap());
+            assert_eq!(
+                fs::read_to_string(dir.join("higgs.log.1")).unwrap(),
+                "0123456789"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "");
         });
     }
 

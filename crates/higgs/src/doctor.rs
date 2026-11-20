@@ -518,6 +518,28 @@ fn check_models(config: &HiggsConfig, result: &mut DoctorResult) {
                 result,
             );
         }
+        // The incoherent direction the check above cannot see: a suffix window
+        // smaller than the session cap means a cold prompt between the two
+        // values (retained session evicted, client forgot to compact) can only
+        // be served by a full exact prefill up to the session cap — the heavy
+        // prefill spike behind the 2026-07 OOM exit signatures — unless a
+        // prefill drafter is configured to degrade it via PFlash bootstrap.
+        if model.kv_max_session_tokens > 0
+            && model.kv_max_suffix_prefill_tokens * 2 <= model.kv_max_session_tokens
+            && model.prefill_drafter.is_none()
+        {
+            warn(
+                &format!(
+                    "model {label} sets kv_max_suffix_prefill_tokens={} far below \
+                     kv_max_session_tokens={} (less than half): cold \
+                     session prompts between the two values full-prefill up to the session \
+                     cap with no degraded path — align them (raise the suffix window or \
+                     lower the session cap) or configure a prefill_drafter",
+                    model.kv_max_suffix_prefill_tokens, model.kv_max_session_tokens
+                ),
+                result,
+            );
+        }
         if let Err(error) = model.validate_disk_prefix_store() {
             fail(&format!("model {label} disk prefix store: {error}"), result);
         } else if model.disk_prefix_cache_enabled() {
@@ -2408,6 +2430,73 @@ mod tests {
         check_models(&config, &mut result);
         assert_eq!(result.failures, 0);
         assert_eq!(result.warnings, 1, "the ineffective suffix cap must warn");
+    }
+
+    #[test]
+    fn test_kv_suffix_below_session_cap_without_drafter_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        write_model_config_json(dir.path(), "qwen2");
+        let mut model = model_with_path(dir.path().to_str().unwrap().to_owned());
+        model.kv_max_session_tokens = 24_576;
+        model.kv_max_suffix_prefill_tokens = 8_192;
+        let config = HiggsConfig {
+            models: vec![model],
+            ..HiggsConfig::default()
+        };
+        let mut result = empty_result();
+        check_models(&config, &mut result);
+        assert_eq!(result.failures, 0);
+        assert_eq!(
+            result.warnings, 1,
+            "cold prompts between the suffix window and the session cap must warn without a drafter"
+        );
+    }
+
+    #[test]
+    fn test_kv_suffix_below_session_cap_with_drafter_stays_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        write_model_config_json(dir.path(), "qwen2");
+        std::fs::create_dir_all(dir.path().join("drafter")).unwrap();
+        std::fs::write(dir.path().join("drafter/config.json"), "{\"model_type\": \"qwen2\"}").unwrap();
+        let mut model = model_with_path(dir.path().to_str().unwrap().to_owned());
+        model.kv_max_session_tokens = 24_576;
+        model.kv_max_suffix_prefill_tokens = 8_192;
+        model.prefill_drafter = Some(
+            dir.path().join("drafter").to_str().unwrap().to_owned(),
+        );
+        let config = HiggsConfig {
+            models: vec![model],
+            ..HiggsConfig::default()
+        };
+        let mut result = empty_result();
+        check_models(&config, &mut result);
+        assert_eq!(result.failures, 0);
+        assert_eq!(
+            result.warnings, 0,
+            "a configured drafter degrades oversized cold prompts via PFlash bootstrap"
+        );
+    }
+
+    #[test]
+    fn test_kv_suffix_moderately_below_session_cap_stays_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        write_model_config_json(dir.path(), "qwen2");
+        let mut model = model_with_path(dir.path().to_str().unwrap().to_owned());
+        // Stock defaults: the suffix window is 3/4 of the session cap — an
+        // intended margin, not a cliff, so it must not warn.
+        model.kv_max_session_tokens = 32_768;
+        model.kv_max_suffix_prefill_tokens = 24_576;
+        let config = HiggsConfig {
+            models: vec![model],
+            ..HiggsConfig::default()
+        };
+        let mut result = empty_result();
+        check_models(&config, &mut result);
+        assert_eq!(result.failures, 0);
+        assert_eq!(
+            result.warnings, 0,
+            "a suffix window at or above half the session cap is the intended margin, not a cliff"
+        );
     }
 
     #[test]

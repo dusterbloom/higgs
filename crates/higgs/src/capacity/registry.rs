@@ -53,6 +53,15 @@ pub struct ModelCapacityFacts {
     pub cache_capabilities: CacheCapabilities,
     pub configured_total_token_ceiling: Option<u64>,
     pub configured_output_token_ceiling: Option<u64>,
+    /// Raw `kv_max_session_tokens` config value (0 = uncapped).
+    pub kv_max_session_tokens: u64,
+    /// Raw `kv_max_suffix_prefill_tokens` config value.
+    pub kv_max_suffix_prefill_tokens: u64,
+    /// Drafter configured and compression not `Off` — a degraded PFlash
+    /// bootstrap exists for oversized cold session prompts.
+    pub pflash_bootstrap_ready: bool,
+    /// Raw `prefill_threshold` config value.
+    pub prefill_threshold_tokens: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -663,12 +672,23 @@ impl CapacityRegistry {
                 .iter()
                 .map(|(name, entry)| {
                     let snapshot = snapshot_for(&self.boot_id, name, entry, state.pressure);
+                    // Raw admission bounds from the loaded model's config, so
+                    // clients (nanobot) can compact before crossing them
+                    // instead of discovering them as typed rejections.
+                    let caps = entry.active.as_ref().map(|active| &active.facts);
                     super::CapacityModelDiagnostics {
                         model: name.clone(),
                         generation: entry.generation,
                         available: snapshot.availability == CapacityAvailability::Available,
                         basis: CapacityBasis::Configured,
                         pressure: state.pressure,
+                        kv_max_session_tokens: caps.map_or(0, |facts| facts.kv_max_session_tokens),
+                        kv_max_suffix_prefill_tokens: caps
+                            .map_or(0, |facts| facts.kv_max_suffix_prefill_tokens),
+                        pflash_bootstrap_ready: caps
+                            .is_some_and(|facts| facts.pflash_bootstrap_ready),
+                        prefill_threshold_tokens: caps
+                            .map_or(0, |facts| facts.prefill_threshold_tokens),
                         safe_total_tokens: snapshot.safe_total_tokens,
                         recommended_output_tokens: snapshot.recommended_output_tokens,
                         max_prompt_tokens: snapshot.max_prompt_tokens,

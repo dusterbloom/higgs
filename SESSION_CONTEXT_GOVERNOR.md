@@ -7,6 +7,26 @@ latency, retained KV cliffs, PFlash session bootstrap, LCM admission, and duplic
 loops. Keep changes source-grounded. Do not use stale docs as authority when current
 source disagrees.
 
+## 2026-11 Update — Server-Side State
+
+Landed since this brief was written (verified in source):
+
+- `successor_fits_retention_token_cap` pre-admission rejects oversized session
+  successors with a typed `RetainedSessionUnavailable` (HTTP 409) before generation.
+- `BootstrapPFlash` degraded bootstrap serves oversized cold session prompts when a
+  drafter is configured (H2), with its own trace outcome and metrics.
+- Worker-acceptance revalidation fails typed when the retained lease is evicted mid-request.
+
+Landed on `fix/session-admission-observability`:
+
+- `/metrics.capacity.models[]` publishes the raw per-model admission bounds:
+  `kvMaxSessionTokens`, `kvMaxSuffixPrefillTokens`, `pflashBootstrapReady`,
+  `prefillThresholdTokens` — the input N1's "better version" needs.
+- `higgs doctor` warns when `kv_max_suffix_prefill_tokens < kv_max_session_tokens` with
+  no prefill drafter (the 2026-07 live shape: 8192 vs 24576).
+- The daemon log appends with 8 MiB rotation instead of truncating on every spawn, so
+  crash evidence (exit signatures vs server-side traces) survives restarts.
+
 ## Live Failure Being Designed Against
 
 Live Higgs logs showed a retained session growing normally:

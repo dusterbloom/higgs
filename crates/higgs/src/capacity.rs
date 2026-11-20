@@ -142,6 +142,10 @@ pub(crate) fn route_test_facts(
         },
         configured_total_token_ceiling: Some(token_ceiling),
         configured_output_token_ceiling: Some(token_ceiling),
+        kv_max_session_tokens: 0,
+        kv_max_suffix_prefill_tokens: 0,
+        pflash_bootstrap_ready: false,
+        prefill_threshold_tokens: 0,
     }
 }
 
@@ -657,6 +661,21 @@ pub struct CapacityModelDiagnostics {
     pub safe_total_tokens: u64,
     pub recommended_output_tokens: u64,
     pub max_prompt_tokens: u64,
+    /// Raw `kv_max_session_tokens` admission bound (0 = uncapped). A prompt
+    /// whose successor (prompt + reserved output) would cross it is rejected
+    /// with a typed `RetainedSessionUnavailable` before generation — clients
+    /// should compact below this, not retry against it.
+    pub kv_max_session_tokens: u64,
+    /// `kv_max_suffix_prefill_tokens`: the largest uncached suffix one
+    /// continued turn may prefill, and the largest cold prompt an exact
+    /// bootstrap may full-prefill.
+    pub kv_max_suffix_prefill_tokens: u64,
+    /// A prefill drafter is loaded with compression enabled, so oversized
+    /// cold session prompts degrade through PFlash bootstrap instead of a
+    /// full exact prefill.
+    pub pflash_bootstrap_ready: bool,
+    /// Prompt size at or above which `auto` prefill compression engages.
+    pub prefill_threshold_tokens: u64,
 }
 
 impl Default for CapacityDiagnostics {
