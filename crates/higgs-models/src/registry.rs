@@ -36,6 +36,9 @@ pub fn detect_model_type<P: AsRef<Path>>(model_dir: P) -> Result<String, ModelEr
 pub fn runtime_family(model_type: &str) -> &str {
     match model_type {
         "clover_moe" => "qwen3_5_moe",
+        // The looped Inkling-2-Mini checkpoint shares the `inkling2` runtime
+        // (the loop schedule comes from `loop_config`, not the model type).
+        "inkling2_loop" => "inkling2",
         other => other,
     }
 }
@@ -98,6 +101,8 @@ pub fn is_supported(model_type: &str) -> bool {
             | "deepseek_v2"
             | "lfm2_moe"
             | "lfm3"
+            | "inkling2"
+            | "inkling2_loop"
     )
 }
 

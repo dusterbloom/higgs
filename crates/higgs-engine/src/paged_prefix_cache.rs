@@ -2283,6 +2283,7 @@ fn is_turboquant(cache: &AnyCache) -> bool {
         AnyCache::Hybrid(layers) => layers
             .iter()
             .any(|l| matches!(l, Some(LayerCache::KV(c)) if c.kv_cache_config().is_turboquant())),
+        AnyCache::Inkling(_) => false,
     }
 }
 
@@ -2297,6 +2298,11 @@ fn kv_offset(cache: &AnyCache) -> Option<i32> {
             Some(LayerCache::KV(c)) => Some(KeyValueCache::offset(c)),
             _ => None,
         }),
+        AnyCache::Inkling(layers) => layers
+            .iter()
+            .flatten()
+            .next()
+            .map(higgs_models::inkling2::InklingLayerCache::offset),
     }
 }
 
@@ -2495,6 +2501,11 @@ fn slice_into_blocks(
         AnyCache::KV(kv_layers) => kv_layers,
         AnyCache::Hybrid(layers) => {
             return slice_hybrid_into_blocks(cache, layers, block_size, max_tokens, shared_blocks);
+        }
+        AnyCache::Inkling(_) => {
+            return Err(Exception::custom(
+                "paged prefix storage does not support inkling2 caches yet",
+            ));
         }
     };
 

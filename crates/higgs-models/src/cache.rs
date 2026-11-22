@@ -2610,9 +2610,16 @@ mod tests {
         let transposed = arr.transpose_axes(&[0, 2, 1, 3]).unwrap(); // [B=1, H=2, L=3, D=4]
         assert_eq!(transposed.shape(), &[1, 2, 3, 4]);
         transposed.eval().unwrap();
-        assert_eq!(
-            transposed.try_as_slice::<f32>().unwrap_err(),
-            mlx_rs::error::AsSliceError::NotContiguous
+        // This mlx-rs pin carries no contiguity guard on `try_as_slice` (an
+        // earlier pin raised `AsSliceError::NotContiguous`); after `eval` MLX
+        // has materialized the transposed layout, so the raw slice is already
+        // valid. The flatten+reshape below stays as the belt-and-suspenders
+        // contract TurboQuantStorage::append relies on.
+        let raw = transposed.try_as_slice::<f32>().unwrap();
+        let raw_4 = *raw.get(4).unwrap();
+        assert!(
+            (raw_4 - 4.0).abs() < f32::EPSILON,
+            "this pin returns STORAGE-order bytes silently (slice[4] is the original-layout element 4, not the transposed element 8); the flatten+reshape below is what restores logical order; got {raw_4}"
         );
 
         // Verify the fix: flatten+reshape forces contiguous layout

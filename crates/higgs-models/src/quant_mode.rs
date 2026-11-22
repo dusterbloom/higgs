@@ -24,6 +24,13 @@ pub enum QuantMode {
     Affine,
     /// MX-format E2M1 (4-bit) with a shared 8-bit block exponent, no bias.
     MxFp4,
+    /// NVIDIA FP4 (E2M1, 4-bit, group 16) with an E4M3 block scale and a
+    /// per-tensor/per-expert `global_scale` multiplier. MLX runs the packed
+    /// kernel without the global scale; callers apply `y * gs[idx]` after.
+    NvFp4,
+    /// MX-format E4M3 (8-bit, group 32) with a shared 8-bit block exponent,
+    /// no bias and no global scale.
+    MxFp8,
     /// Unquantized dense weights (bf16/fp16). Used when a tensor has no
     /// `.scales` in the checkpoint (e.g. GDN dynamics in mixed-precision models).
     /// Not a config.json value — set by the loader after checkpoint pre-scan.
@@ -37,6 +44,8 @@ impl QuantMode {
             // Dense never reaches the C FFI — QLinear uses plain matmul.
             Self::Affine | Self::Dense => c"affine",
             Self::MxFp4 => c"mxfp4",
+            Self::NvFp4 => c"nvfp4",
+            Self::MxFp8 => c"mxfp8",
         }
     }
 
@@ -47,12 +56,24 @@ impl QuantMode {
     pub fn parse(s: &str) -> Self {
         match s.trim() {
             "mxfp4" => Self::MxFp4,
+            "nvfp4" => Self::NvFp4,
+            "mxfp8" => Self::MxFp8,
             _ => Self::Affine,
         }
     }
 
+    /// Any MX/NV block format: no zero-point biases in the checkpoint.
+    pub const fn is_mx(&self) -> bool {
+        matches!(self, Self::MxFp4 | Self::NvFp4 | Self::MxFp8)
+    }
+
     pub const fn is_mxfp4(&self) -> bool {
         matches!(self, Self::MxFp4)
+    }
+
+    /// True for any format whose packed kernel takes no zero-point biases.
+    pub const fn is_block_float(&self) -> bool {
+        matches!(self, Self::MxFp4 | Self::NvFp4 | Self::MxFp8)
     }
 
     pub const fn is_dense(&self) -> bool {
@@ -402,4 +423,77 @@ mod tests {
             "mxfp4 round-trip absolute error too high: {max_abs:.4}"
         );
     }
+}
+
+/// Expert-gathered quantized matmul that honours `mode` (the general FFI the
+/// affine `gather_qmm` in `qwen3_next.rs` specialises).
+///
+/// `rhs_indices` selects which expert weight matrix each batch element uses.
+/// The C API takes no per-expert global scale; NvFp4 callers multiply the
+/// result by `global_scale[indices]` themselves (exact: `gs` is a per-expert
+/// scalar on the dequantized product).
+///
+/// # Safety
+///
+/// Calls MLX's C FFI directly.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+pub(crate) fn gather_qmm_mode(
+    x: &Array,
+    w: &Array,
+    scales: &Array,
+    biases: &Array,
+    rhs_indices: &Array,
+    transpose: bool,
+    group_size: i32,
+    bits: i32,
+    mode: QuantMode,
+    sorted_indices: bool,
+) -> Result<Array, Exception> {
+    let stream = Stream::task_local_or_default();
+    // Block-float modes carry no zero-point biases; pass a null handle.
+    let owns_null = mode.is_block_float();
+    let null_biases = unsafe { mlx_sys::mlx_array_new() };
+    let biases_ptr = if owns_null {
+        null_biases
+    } else {
+        biases.as_ptr()
+    };
+    let mut result = unsafe { mlx_sys::mlx_array_new() };
+    let status = unsafe {
+        mlx_sys::mlx_gather_qmm(
+            &raw mut result,
+            x.as_ptr(),
+            w.as_ptr(),
+            scales.as_ptr(),
+            biases_ptr,
+            /* lhs */ {
+                let lhs = mlx_sys::mlx_array_new();
+                lhs
+            },
+            rhs_indices.as_ptr(),
+            transpose,
+            mlx_sys::mlx_optional_int_ {
+                value: group_size,
+                has_value: true,
+            },
+            mlx_sys::mlx_optional_int_ {
+                value: bits,
+                has_value: true,
+            },
+            mode.cstr().as_ptr(),
+            sorted_indices,
+            stream.as_ptr(),
+        )
+    };
+    if owns_null {
+        unsafe { mlx_sys::mlx_array_free(null_biases) };
+    }
+    if status != 0 {
+        unsafe { mlx_sys::mlx_array_free(result) };
+        return Err(Exception::custom(format!(
+            "gather_qmm_mode failed (mode={}, bits={bits}, group={group_size})",
+            mode.cstr().to_string_lossy()
+        )));
+    }
+    Ok(unsafe { Array::from_ptr(result) })
 }

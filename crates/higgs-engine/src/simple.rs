@@ -561,6 +561,7 @@ fn any_model_variant_name(model: &AnyModel) -> &'static str {
         AnyModel::BonsaiQ1(_) => "BonsaiQ1",
         AnyModel::Lfm2Moe(_) => "Lfm2Moe",
         AnyModel::Lfm3(_) => "Lfm3",
+        AnyModel::Inkling2(_) => "Inkling2",
     }
 }
 

@@ -410,6 +410,10 @@ impl DiskPrefixStore {
                 ),
             ))),
             AnyCache::Hybrid(_) => Ok(Some((token_count, AnyCache::Hybrid(layers)))),
+            // inkling2 prefixes (sliding ring + conv windows) are not
+            // disk-persistable yet; declining keeps the request on the
+            // ordinary prefill path.
+            AnyCache::Inkling(_) => Ok(None),
         }
     }
 
@@ -599,6 +603,11 @@ enum PrototypeLayer {
 
 fn cache_layers(cache: &AnyCache) -> std::io::Result<Vec<DiskLayer<'_>>> {
     let layers = match cache {
+        AnyCache::Inkling(_) => {
+            return Err(std::io::Error::other(
+                "inkling2 prefixes cannot be persisted yet",
+            ));
+        }
         AnyCache::KV(layers) => layers
             .iter()
             .map(|layer| match layer {
@@ -646,6 +655,11 @@ fn cache_kv_layer(kv: &SteppingKeyValueCache) -> std::io::Result<DiskLayer<'_>> 
 
 fn prototype_layers(cache: &AnyCache) -> std::io::Result<Vec<PrototypeLayer>> {
     let layers = match cache {
+        AnyCache::Inkling(_) => {
+            return Err(std::io::Error::other(
+                "inkling2 prefixes cannot be restored yet",
+            ));
+        }
         AnyCache::KV(layers) => layers.iter().map(prototype_kv_layer).collect(),
         AnyCache::Hybrid(layers) => layers
             .iter()

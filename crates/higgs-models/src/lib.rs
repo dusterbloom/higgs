@@ -110,6 +110,7 @@ pub mod verify_rope_probe {
         crate::qwen3_next::apply_qwen3_next_rope(x.clone(), &rope()?, offset, None)
     }
 }
+pub mod inkling2;
 pub mod lfm2_moe;
 pub mod lfm3;
 pub mod mlx_exec;
@@ -283,6 +284,9 @@ pub enum AnyCache {
     KV(Vec<Option<cache::SteppingKeyValueCache>>),
     /// Hybrid KV+SSM cache for `qwen3_next`.
     Hybrid(Vec<Option<LayerCache>>),
+    /// Per-visit caches for `inkling2` (sliding ring + conv windows, or
+    /// stepping KV + conv windows, one slot per executed layer visit).
+    Inkling(Vec<Option<inkling2::InklingLayerCache>>),
 }
 
 impl AnyCache {
@@ -304,6 +308,11 @@ impl AnyCache {
                     }
                 }
             }
+            Self::Inkling(layers) => {
+                for layer in layers.iter_mut().flatten() {
+                    layer.trim_by(count);
+                }
+            }
         }
     }
 
@@ -320,6 +329,7 @@ impl AnyCache {
         match self {
             Self::KV(_) => None,
             Self::Hybrid(_) => Some(self.deep_clone()),
+            Self::Inkling(_) => Some(self.deep_clone()),
         }
     }
 
@@ -360,6 +370,11 @@ impl AnyCache {
                     }
                 }
             }
+            Self::Inkling(layers) => {
+                for layer in layers.iter().flatten() {
+                    targets.extend(layer.eval_targets());
+                }
+            }
         }
         targets
     }
@@ -394,6 +409,11 @@ impl AnyCache {
                     }
                 }
             }
+            Self::Inkling(layers) => {
+                for layer in layers.iter().flatten() {
+                    total = total.saturating_add(layer.approx_bytes());
+                }
+            }
         }
         total
     }
@@ -416,6 +436,11 @@ impl AnyCache {
                     LayerCache::Arrays(_) => None,
                 })
                 .unwrap_or(0),
+            Self::Inkling(layers) => layers
+                .iter()
+                .flatten()
+                .next()
+                .map_or(0, inkling2::InklingLayerCache::offset),
         }
     }
 
@@ -476,6 +501,21 @@ impl AnyCache {
                     }
                 }
             }
+            Self::Inkling(layers) => {
+                for (index, layer) in layers.iter().enumerate() {
+                    let Some(layer) = layer else {
+                        return Err(Exception::custom(format!(
+                            "cache missing layer {index} at absolute boundary {expected}"
+                        )));
+                    };
+                    let actual = layer.offset();
+                    if actual != expected {
+                        return Err(Exception::custom(format!(
+                            "cache layer {index} inkling offset {actual} does not match absolute boundary {expected}"
+                        )));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -509,6 +549,11 @@ impl AnyCache {
                     }
                 }
             }
+            Self::Inkling(layers) => {
+                for layer in layers.iter().flatten() {
+                    targets.extend(layer.eval_targets());
+                }
+            }
         }
         if targets.is_empty() {
             return Ok(());
@@ -534,6 +579,14 @@ impl AnyCache {
                         kv.prune_span(a, b, rope)?;
                     }
                 }
+            }
+            // The block/relative attention positions are derived from cache
+            // offsets, so prefix pruning + renumbering needs dedicated
+            // handling (stage 2 of inkling2 support).
+            Self::Inkling(_) => {
+                return Err(Exception::custom(
+                    "prune_span not yet supported for inkling2 caches",
+                ));
             }
         }
         Ok(())
@@ -569,6 +622,11 @@ impl AnyCache {
                         }
                     }
                 }
+            }
+            Self::Inkling(_) => {
+                return Err(Exception::custom(
+                    "TurboQuant retention is not supported for inkling2 caches",
+                ));
             }
         }
         Ok(compressed)
@@ -618,6 +676,17 @@ impl AnyCache {
                     })
                     .collect::<Result<Vec<_>, Exception>>()?,
             )),
+            Self::Inkling(layers) => Ok(Self::Inkling(
+                layers
+                    .iter()
+                    .map(|layer| {
+                        layer
+                            .as_ref()
+                            .map(inkling2::InklingLayerCache::try_deep_clone)
+                            .transpose()
+                    })
+                    .collect::<Result<Vec<_>, Exception>>()?,
+            )),
         }
     }
 
@@ -634,6 +703,9 @@ impl AnyCache {
                     LayerCache::Arrays(arrays) => arrays.estimated_bytes(),
                 })
             }),
+            Self::Inkling(layers) => layers.iter().flatten().fold(0usize, |total, cache| {
+                total.saturating_add(cache.approx_bytes())
+            }),
         }
     }
 
@@ -642,6 +714,7 @@ impl AnyCache {
         match self {
             Self::Hybrid(c) => Ok(c),
             Self::KV(_) => Err(Exception::custom("expected Hybrid cache, got KV")),
+            Self::Inkling(_) => Err(Exception::custom("expected Hybrid cache, got Inkling")),
         }
     }
 
@@ -650,6 +723,7 @@ impl AnyCache {
         match self {
             Self::Hybrid(c) => Ok(c),
             Self::KV(_) => Err(Exception::custom("expected Hybrid cache, got KV")),
+            Self::Inkling(_) => Err(Exception::custom("expected Hybrid cache, got Inkling")),
         }
     }
 }
@@ -738,6 +812,9 @@ pub enum AnyModel {
     Lfm2Moe(lfm2_moe::Lfm2MoeCausalLM),
     /// `LiquidAI` LFM3: dense short-conv/local/global-attention hybrid.
     Lfm3(lfm3::Lfm3CausalLM),
+    /// Thinking Machines Inkling 2: looped block-attention-residual MoE
+    /// decoder with relative (no-RoPE) attention and short convolutions.
+    Inkling2(inkling2::Inkling2CausalLM),
 }
 
 fn checked_head_dim(hidden_size: i32, num_attention_heads: i32) -> Result<i32, Exception> {
@@ -862,6 +939,7 @@ impl AnyModel {
             (Self::Qwen3Next(m), AnyCache::Hybrid(c)) => m.forward_hidden(inputs, mask, c),
             (Self::Lfm2Moe(m), AnyCache::Hybrid(c)) => m.forward_hidden(inputs, mask, c),
             (Self::Lfm3(m), AnyCache::Hybrid(c)) => m.forward_hidden(inputs, mask, c),
+            (Self::Inkling2(m), AnyCache::Inkling(c)) => m.forward_hidden(inputs, mask, c),
             (Self::BonsaiQ1(m), AnyCache::KV(c)) => bonsai_q1::forward_trunk_free(m, c, inputs),
             _ => Err(Exception::custom("Model/cache type mismatch")),
         }
@@ -916,6 +994,7 @@ impl AnyModel {
             (Self::DeepSeekV2(m), AnyCache::KV(c)) => m.forward_all_logits(inputs, mask, c),
             (Self::Lfm2Moe(m), AnyCache::Hybrid(c)) => m.forward_all_logits(inputs, mask, c),
             (Self::Lfm3(m), AnyCache::Hybrid(c)) => m.forward_all_logits(inputs, mask, c),
+            (Self::Inkling2(m), AnyCache::Inkling(c)) => m.forward_all_logits(inputs, mask, c),
             (Self::Qwen3Next(m), AnyCache::Hybrid(c)) => {
                 let (_, logits) = m.forward_with_hidden(inputs, mask, c)?;
                 Ok(logits)
@@ -1058,7 +1137,8 @@ impl AnyModel {
             | Self::DeepSeekV2(_)
             | Self::BonsaiQ1(_)
             | Self::Lfm2Moe(_)
-            | Self::Lfm3(_) => Err(Exception::custom(
+            | Self::Lfm3(_)
+            | Self::Inkling2(_) => Err(Exception::custom(
                 "Batched forward only supported for Transformer, LlavaQwen2, and Qwen3Next models",
             )),
         }
@@ -1121,7 +1201,8 @@ impl AnyModel {
             | Self::DeepSeekV2(_)
             | Self::BonsaiQ1(_)
             | Self::Lfm2Moe(_)
-            | Self::Lfm3(_) => None,
+            | Self::Lfm3(_)
+            | Self::Inkling2(_) => None,
         }
     }
 
@@ -1168,7 +1249,8 @@ impl AnyModel {
             | Self::DeepSeekV2(_)
             | Self::BonsaiQ1(_)
             | Self::Lfm2Moe(_)
-            | Self::Lfm3(_) => Err(Exception::custom("MTP not supported for this model")),
+            | Self::Lfm3(_)
+            | Self::Inkling2(_) => Err(Exception::custom("MTP not supported for this model")),
         }
     }
 
@@ -1193,7 +1275,8 @@ impl AnyModel {
             | Self::DeepSeekV2(_)
             | Self::BonsaiQ1(_)
             | Self::Lfm2Moe(_)
-            | Self::Lfm3(_) => Err(Exception::custom("MTP not supported for this model")),
+            | Self::Lfm3(_)
+            | Self::Inkling2(_) => Err(Exception::custom("MTP not supported for this model")),
         }
     }
 
@@ -1218,7 +1301,8 @@ impl AnyModel {
             | Self::DeepSeekV2(_)
             | Self::BonsaiQ1(_)
             | Self::Lfm2Moe(_)
-            | Self::Lfm3(_) => Err(Exception::custom("MTP not supported for this model")),
+            | Self::Lfm3(_)
+            | Self::Inkling2(_) => Err(Exception::custom("MTP not supported for this model")),
         }
     }
 
@@ -1243,7 +1327,8 @@ impl AnyModel {
             | Self::DeepSeekV2(_)
             | Self::BonsaiQ1(_)
             | Self::Lfm2Moe(_)
-            | Self::Lfm3(_) => Err(Exception::custom("MTP not supported for this model")),
+            | Self::Lfm3(_)
+            | Self::Inkling2(_) => Err(Exception::custom("MTP not supported for this model")),
         }
     }
 
@@ -1299,6 +1384,7 @@ impl AnyModel {
             Self::DeepSeekV2(m) => m.args.hidden_size,
             Self::BonsaiQ1(m) => i32::try_from(m.config.hidden).unwrap_or(i32::MAX),
             Self::Lfm2Moe(m) => m.args.hidden_size,
+            Self::Inkling2(m) => m.args.text_config.hidden_size,
             Self::Lfm3(m) => m.args.hidden_size,
         }
     }
@@ -1342,6 +1428,12 @@ impl AnyModel {
                 m.args.qk_nope_head_dim + m.args.qk_rope_head_dim,
             )),
             Self::Lfm2Moe(m) => Ok((m.args.num_key_value_heads, m.args.head_dim())),
+            // Sliding and global layers share 8 KV heads × 128 here; the
+            // full-attention dims are the canonical answer for cache sizing.
+            Self::Inkling2(m) => Ok((
+                m.args.text_config.num_key_value_heads,
+                m.args.text_config.head_dim,
+            )),
             Self::Lfm3(m) => Ok((m.args.num_key_value_heads, m.args.head_dim())),
             Self::BonsaiQ1(m) => Ok((
                 i32::try_from(m.config.kv_heads).map_err(|e| Exception::custom(e.to_string()))?,
@@ -1480,6 +1572,9 @@ impl AnyModel {
                     Ok(AnyCache::Hybrid(m.make_cache()))
                 }
             }
+            Self::Inkling2(m) => {
+                Ok(AnyCache::Inkling(m.make_cache()))
+            }
             Self::Lfm2Moe(m) => {
                 if kv_cache_config.is_turboquant() {
                     return Err(Exception::custom(
@@ -1539,7 +1634,8 @@ impl AnyModel {
             | Self::DeepSeekV2(_)
             | Self::BonsaiQ1(_)
             | Self::Lfm2Moe(_)
-            | Self::Lfm3(_) => None,
+            | Self::Lfm3(_)
+            | Self::Inkling2(_) => None,
         }
     }
 
@@ -1560,7 +1656,8 @@ impl AnyModel {
             | Self::DeepSeekV2(_)
             | Self::BonsaiQ1(_)
             | Self::Lfm2Moe(_)
-            | Self::Lfm3(_) => None,
+            | Self::Lfm3(_)
+            | Self::Inkling2(_) => None,
         }
     }
 
@@ -1820,7 +1917,8 @@ impl AnyModel {
             | Self::DeepSeekV2(_)
             | Self::BonsaiQ1(_)
             | Self::Lfm2Moe(_)
-            | Self::Lfm3(_) => Err(Exception::custom(
+            | Self::Lfm3(_)
+            | Self::Inkling2(_) => Err(Exception::custom(
                 "embed_token_ids only implemented for Qwen3Next",
             )),
         }
@@ -1845,7 +1943,8 @@ impl AnyModel {
             | Self::DeepSeekV2(_)
             | Self::BonsaiQ1(_)
             | Self::Lfm2Moe(_)
-            | Self::Lfm3(_) => None,
+            | Self::Lfm3(_)
+            | Self::Inkling2(_) => None,
         }
     }
 
@@ -1865,7 +1964,8 @@ impl AnyModel {
             | Self::DeepSeekV2(_)
             | Self::BonsaiQ1(_)
             | Self::Lfm2Moe(_)
-            | Self::Lfm3(_) => Err(Exception::custom(
+            | Self::Lfm3(_)
+            | Self::Inkling2(_) => Err(Exception::custom(
                 "forward_all_logits_from_hidden only implemented for Qwen3Next",
             )),
         }
@@ -3467,7 +3567,7 @@ mod tests {
         let cache = AnyCache::KV(vec![None, Some(cache::SteppingKeyValueCache::new())]);
         match &cache {
             AnyCache::KV(layers) => assert_eq!(layers.len(), 2),
-            AnyCache::Hybrid(_) => panic!("Expected KV variant"),
+            AnyCache::Hybrid(_) | AnyCache::Inkling(_) => panic!("Expected KV variant"),
         }
     }
 
@@ -3584,7 +3684,7 @@ mod tests {
                     assert!(c.is_some());
                 }
             }
-            AnyCache::Hybrid(_) => panic!("Expected KV variant"),
+            AnyCache::Hybrid(_) | AnyCache::Inkling(_) => panic!("Expected KV variant"),
         }
     }
 
@@ -3593,7 +3693,7 @@ mod tests {
         let cache = super::make_kv_cache(0);
         match &cache {
             AnyCache::KV(layers) => assert!(layers.is_empty()),
-            AnyCache::Hybrid(_) => panic!("Expected KV variant"),
+            AnyCache::Hybrid(_) | AnyCache::Inkling(_) => panic!("Expected KV variant"),
         }
     }
 
@@ -3602,7 +3702,7 @@ mod tests {
         let cache = super::make_kv_cache(-1);
         match &cache {
             AnyCache::KV(layers) => assert!(layers.is_empty()),
-            AnyCache::Hybrid(_) => panic!("Expected KV variant"),
+            AnyCache::Hybrid(_) | AnyCache::Inkling(_) => panic!("Expected KV variant"),
         }
     }
 
@@ -3639,7 +3739,7 @@ mod tests {
         let cache = any.make_cache().unwrap();
         match &cache {
             AnyCache::KV(layers) => assert_eq!(layers.len(), 4),
-            AnyCache::Hybrid(_) => panic!("Expected KV cache for Nanbeige"),
+            AnyCache::Hybrid(_) | AnyCache::Inkling(_) => panic!("Expected KV cache for Nanbeige"),
         }
         assert!(!any.supports_batched_decode());
     }
@@ -3677,7 +3777,7 @@ mod tests {
         let cache = any.make_cache().unwrap();
         match &cache {
             AnyCache::KV(layers) => assert_eq!(layers.len(), 2),
-            AnyCache::Hybrid(_) => panic!("Expected KV cache for Qwen3Moe"),
+            AnyCache::Hybrid(_) | AnyCache::Inkling(_) => panic!("Expected KV cache for Qwen3Moe"),
         }
     }
 
@@ -3712,7 +3812,7 @@ mod tests {
                         .all(super::cache::KeyValueCache::is_quantized)
                 );
             }
-            AnyCache::Hybrid(_) => panic!("Expected KV cache for Qwen3Moe"),
+            AnyCache::Hybrid(_) | AnyCache::Inkling(_) => panic!("Expected KV cache for Qwen3Moe"),
         }
     }
 

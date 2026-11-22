@@ -143,6 +143,11 @@ pub fn load_model<P: AsRef<Path>>(model_dir: P) -> Result<AnyModel, EngineError>
                 .map_err(EngineError::Model)?;
             Ok(AnyModel::Lfm3(model))
         }
+        "inkling2" => {
+            let model = higgs_models::inkling2::load_inkling2_model(&config.model_dir)
+                .map_err(EngineError::Model)?;
+            Ok(AnyModel::Inkling2(model))
+        }
         other => Err(EngineError::Model(
             higgs_models::error::ModelError::UnsupportedModel(other.to_owned()),
         )),
