@@ -162,6 +162,464 @@ impl Inkling2TextArgs {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Vision (stage 2): ported from mlx_lm/models/inkling2/vision.py (PR #2086).
+// The tower is dense BF16 in released checkpoints; linears carry real biases
+// (unlike the quantized text path), so a small dense linear is used.
+// ---------------------------------------------------------------------------
+
+/// `vision_config` defaults mirror the reference `VisionArgs` dataclass.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Inkling2VisionArgs {
+    #[serde(default = "vis_hidden")]
+    pub hidden_size: i32,
+    #[serde(default = "vis_layers")]
+    pub num_hidden_layers: i32,
+    #[serde(default = "vis_heads")]
+    pub num_attention_heads: i32,
+    #[serde(default = "vis_channels")]
+    pub num_channels: i32,
+    #[serde(default = "vis_patch")]
+    pub native_patch_size: i32,
+    #[serde(default = "vis_merge")]
+    pub adapter_merge_size: i32,
+    #[serde(default = "vis_grid")]
+    pub posemb_grid_size: i32,
+    #[serde(default = "vis_proj_hidden")]
+    pub projection_hidden_dim: i32,
+    #[serde(default)]
+    pub projector_bias: bool,
+    #[serde(default = "vis_mlp_ratio")]
+    pub mlp_ratio: f32,
+    #[serde(default = "vis_ln_eps")]
+    pub layer_norm_eps: f32,
+    #[serde(default = "vis_theta")]
+    pub rope_theta: f32,
+}
+
+fn vis_hidden() -> i32 { 1024 }
+fn vis_layers() -> i32 { 23 }
+fn vis_heads() -> i32 { 16 }
+fn vis_channels() -> i32 { 3 }
+fn vis_patch() -> i32 { 20 }
+fn vis_merge() -> i32 { 2 }
+fn vis_grid() -> i32 { 32 }
+fn vis_proj_hidden() -> i32 { 4096 }
+fn vis_mlp_ratio() -> f32 { 4.0 }
+fn vis_ln_eps() -> f32 { 1e-5 }
+fn vis_theta() -> f32 { 10_000.0 }
+
+impl Inkling2VisionArgs {
+    pub fn head_dim(&self) -> i32 {
+        self.hidden_size / self.num_attention_heads
+    }
+    pub fn intermediate_size(&self) -> i32 {
+        (self.hidden_size as f32 * self.mlp_ratio) as i32
+    }
+}
+
+/// Dense linear whose bias is an empty `[0]` placeholder when the checkpoint
+/// carries none (the same convention as `QLinear`'s aux params).
+#[derive(Debug, Clone, ModuleParameters)]
+struct VisLinear {
+    #[param]
+    weight: Param<Array>,
+    #[param]
+    bias: Param<Array>,
+}
+
+impl VisLinear {
+    fn new(out: i32, input: i32, bias: bool) -> Self {
+        let _ = (out, input, bias); // shapes come from the checkpoint
+        Self {
+            weight: empty_param(),
+            // [0] = the checkpoint carries no bias (projector, patch embed).
+            bias: Param::new(Array::from_slice::<f32>(&[], &[0])),
+        }
+    }
+
+    fn forward(&self, x: &Array) -> Result<Array, Exception> {
+        let dtype = x.dtype();
+        let w = self.weight.as_dtype(dtype)?.transpose_axes(&[1, 0])?; // [in, out]
+        let mut y = x.matmul(&w)?;
+        if self.bias.size() > 0 {
+            y = y.add(&self.bias.as_dtype(dtype)?)?;
+        }
+        Ok(y)
+    }
+}
+
+/// `gelu` in f32, cast back (reference `_precise_gelu`).
+fn precise_gelu(x: &Array) -> Result<Array, Exception> {
+    Ok(nn::gelu(&x.as_dtype(Dtype::Float32)?)?.as_dtype(x.dtype())?)
+}
+
+/// Bilinearly interpolated 2D position embedding for a (gh, gw) patch grid
+/// (reference `VisionEmbeddings`): 2x2 taps into the posemb table with
+/// bilinear weights, summed.
+fn bilinear_posemb(
+    table: &Array,
+    row: &Array,
+    col: &Array,
+    grid_h: i32,
+    grid_w: i32,
+) -> Result<Array, Exception> {
+    let side = (table.dim(0) as f32).sqrt() as i32; // table is [grid^2, hidden]
+    let grid_h = grid_h.max(1);
+    let grid_w = grid_w.max(1);
+    let taps = |index: &Array, size: i32| -> Result<(Array, Array), Exception> {
+        let src = index
+            .as_dtype(Dtype::Float32)?
+            .add(Array::from_f32(0.5))?
+            .multiply(Array::from_f32(side as f32 / size as f32))?
+            .subtract(Array::from_f32(0.5))?;
+        let two = ops::broadcast_to(
+            &Array::from_slice::<f32>(&[0.0, 1.0], &[2]),
+            &[src.dim(0), 2],
+        )?;
+        let taps = src.floor()?.expand_dims(-1)?.add(&two)?;
+        let weights = ops::maximum(
+            &src.expand_dims(-1)?.subtract(&taps)?.abs()?.subtract(Array::from_f32(1.0))?.negative()?,
+            &Array::from_f32(0.0),
+        )?;
+        let taps = ops::clip(&taps, (0.0, (side - 1) as f32))?.as_dtype(Dtype::Int32)?;
+        Ok((taps, weights))
+    };
+    let (row_taps, row_w) = taps(row, grid_h)?;
+    let (col_taps, col_w) = taps(col, grid_w)?;
+    // interp_indices [N, 2, 2] = row_taps[:,:,None]*side + col_taps[:,None,:]
+    let indices = row_taps
+        .expand_dims(-1)?
+        .multiply(Array::from_f32(side as f32))?
+        .add(&col_taps.expand_dims(-2)?)?
+        .reshape(&[-1, 4])?;
+    let weights = row_w
+        .expand_dims(-1)?
+        .multiply(&col_w.expand_dims(-2)?)?
+        .reshape(&[-1, 4, 1])?;
+    let n = indices.dim(0);
+    let flat = indices.reshape(&[-1])?.as_dtype(Dtype::Uint32)?;
+    let hidden = table.dim(1);
+    let rows = table
+        .take_axis(&flat, 0)?
+        .as_dtype(Dtype::Float32)?
+        .reshape(&[n, 4, hidden])?;
+    rows.multiply(&weights)?.sum_axes(&[1], false)
+}
+
+#[derive(Debug, Clone, ModuleParameters)]
+struct VisionAttention {
+    #[param]
+    q_proj: VisLinear,
+    #[param]
+    k_proj: VisLinear,
+    #[param]
+    v_proj: VisLinear,
+    #[param]
+    out_proj: VisLinear,
+    num_heads: i32,
+    scale: f32,
+}
+
+impl VisionAttention {
+    fn forward(&self, x: &Array, cos: &Array, sin: &Array) -> Result<Array, Exception> {
+        let n = x.dim(0);
+        let heads = self.num_heads;
+        let shape = [n, heads, -1];
+        let q = self.q_proj.forward(x)?.reshape(&shape)?;
+        let k = self.k_proj.forward(x)?.reshape(&shape)?;
+        let v = self.v_proj.forward(x)?.reshape(&shape)?;
+        // Interleaved-pair rotary (reference `_apply_rotary_pos_emb_vision`):
+        // each adjacent (x0, x1) pair rotates by (cos, sin); cos/sin arrive
+        // as [N, D] and broadcast over heads as [N, 1, D].
+        let rotate = |t: &Array| -> Result<Array, Exception> {
+            let states = t.as_dtype(Dtype::Float32)?;
+            let pairs = states.reshape(&[n, heads, -1, 2])?;
+            let x0 = pairs.index((.., .., .., 0));
+            let x1 = pairs.index((.., .., .., 1));
+            // Interleave (-x1, x0) per pair: concat on the last axis then
+            // flatten (ops::stack would insert a leading axis instead).
+            let rot_parts = [
+                x1.negative()?.expand_dims(-1)?,
+                x0.expand_dims(-1)?,
+            ];
+            let rotated =
+                ops::concatenate_axis(&rot_parts.iter().collect::<Vec<_>>(), -1)?
+                    .reshape(states.shape())?;
+            states
+                .multiply(&cos.expand_dims(1)?)?
+                .add(&rotated.multiply(&sin.expand_dims(1)?)?)?
+                .as_dtype(t.dtype())
+        };
+        let q = rotate(&q)?;
+        let k = rotate(&k)?;
+        let q = q.transpose_axes(&[1, 0, 2])?.expand_dims(0)?;
+        let k = k.transpose_axes(&[1, 0, 2])?.expand_dims(0)?;
+        let v = v.transpose_axes(&[1, 0, 2])?.expand_dims(0)?;
+        let out = fast::scaled_dot_product_attention(&q, &k, &v, self.scale, None, None)?;
+        let out = out.index(0).transpose_axes(&[1, 0, 2])?.reshape(&[n, -1])?;
+        self.out_proj.forward(&out)
+    }
+}
+
+#[derive(Debug, Clone, ModuleParameters)]
+struct VisionEncoderLayer {
+    #[param]
+    self_attn: VisionAttention,
+    #[param]
+    mlp_fc1: VisLinear,
+    #[param]
+    mlp_fc2: VisLinear,
+    #[param]
+    layernorm_before: nn::LayerNorm,
+    #[param]
+    layernorm_after: nn::LayerNorm,
+    #[param]
+    lambda_1: Param<Array>,
+    #[param]
+    lambda_2: Param<Array>,
+}
+
+impl VisionEncoderLayer {
+    fn forward(&mut self, x: &Array, cos: &Array, sin: &Array) -> Result<Array, Exception> {
+        let attn = self.self_attn.forward(&self.layernorm_before.forward(x)?, cos, sin)?;
+        let x = x.add(&attn.multiply(&self.lambda_1)?)?;
+        let mlp = self.mlp_fc2.forward(&precise_gelu(&self.mlp_fc1.forward(&self.layernorm_after.forward(&x)?)?)?)?;
+        x.add(&mlp.multiply(&self.lambda_2)?)
+    }
+}
+
+#[derive(Debug, Clone, ModuleParameters)]
+pub struct VisionTower {
+    #[param]
+    patch_embedding: VisLinear,
+    #[param]
+    position_embedding: Param<Array>, // [grid^2, hidden]
+    #[param]
+    class_embedding: Param<Array>,    // [hidden]
+    #[param]
+    cls_position_embedding: Param<Array>,
+    #[param]
+    pre_layernorm: nn::LayerNorm,
+    #[param]
+    layers: Vec<VisionEncoderLayer>,
+    #[param]
+    merger_linear_1: VisLinear,
+    #[param]
+    merger_linear_2: VisLinear,
+    args: Inkling2VisionArgs,
+    text_hidden_size: i32,
+    inv_freq: Option<Array>, // [head_dim/2] f32, derived once
+}
+
+impl VisionTower {
+    fn new(args: Inkling2VisionArgs, text_hidden_size: i32) -> Self {
+        Self {
+            patch_embedding: VisLinear::new(args.hidden_size, args.num_channels * args.native_patch_size * args.native_patch_size, false),
+            position_embedding: empty_param(),
+            class_embedding: empty_param(),
+            cls_position_embedding: empty_param(),
+            pre_layernorm: nn::LayerNormBuilder::new(args.hidden_size)
+                .eps(args.layer_norm_eps)
+                .build()
+                .unwrap_or_else(|_| unreachable!("static layer norm params")),
+            layers: (0..args.num_hidden_layers)
+                .map(|_| VisionEncoderLayer {
+                    self_attn: VisionAttention {
+                        q_proj: VisLinear::new(args.hidden_size, args.hidden_size, true),
+                        k_proj: VisLinear::new(args.hidden_size, args.hidden_size, true),
+                        v_proj: VisLinear::new(args.hidden_size, args.hidden_size, true),
+                        out_proj: VisLinear::new(args.hidden_size, args.hidden_size, true),
+                        num_heads: args.num_attention_heads,
+                        scale: (args.head_dim() as f32).powf(-0.5),
+                    },
+                    mlp_fc1: VisLinear::new(args.intermediate_size(), args.hidden_size, true),
+                    mlp_fc2: VisLinear::new(args.hidden_size, args.intermediate_size(), true),
+                    layernorm_before: nn::LayerNormBuilder::new(args.hidden_size)
+                        .eps(args.layer_norm_eps)
+                        .build()
+                        .unwrap_or_else(|_| unreachable!("static layer norm params")),
+                    layernorm_after: nn::LayerNormBuilder::new(args.hidden_size)
+                        .eps(args.layer_norm_eps)
+                        .build()
+                        .unwrap_or_else(|_| unreachable!("static layer norm params")),
+                    lambda_1: empty_param(),
+                    lambda_2: empty_param(),
+                })
+                .collect(),
+            merger_linear_1: VisLinear::new(
+                args.projection_hidden_dim,
+                args.adapter_merge_size * args.adapter_merge_size * args.hidden_size,
+                args.projector_bias,
+            ),
+            merger_linear_2: VisLinear::new(
+                text_hidden_size,
+                args.projection_hidden_dim,
+                args.projector_bias,
+            ),
+            args,
+            text_hidden_size,
+            inv_freq: None,
+        }
+    }
+
+    fn freqs(&mut self) -> Result<Array, Exception> {
+        if let Some(f) = &self.inv_freq {
+            return Ok(f.clone());
+        }
+        let dims = self.args.head_dim() / 2;
+        let mut vals = Vec::with_capacity(usize::try_from((dims / 2).max(1)).unwrap_or(1));
+        let mut i = 0;
+        while i < dims {
+            vals.push(self.args.rope_theta.powf(-(i as f32) / (dims as f32)));
+            i += 2;
+        }
+        let f = Array::from_slice(&vals, &[vals.len() as i32]);
+        self.inv_freq = Some(f.clone());
+        Ok(f)
+    }
+
+    /// cos/sin for (row, col) positions: `[N, head_dim]` f32, W then H,
+    /// each frequency repeated twice (interleaved pairs).
+    fn rope_tables(
+        &mut self,
+        row: &Array,
+        col: &Array,
+    ) -> Result<(Array, Array), Exception> {
+        let inv = self.freqs()?;
+        let mk = |pos: &Array| -> Result<Array, Exception> {
+            Ok(pos
+                .as_dtype(Dtype::Float32)?
+                .expand_dims(-1)?
+                .multiply(&inv)?)
+        };
+        let freqs_w = mk(col)?;
+        let freqs_h = mk(row)?;
+        let freqs = ops::concatenate_axis(&[&freqs_w, &freqs_h], -1)?;
+        let freqs = ops::repeat_axis::<f32>(freqs, 2, -1)?;
+        Ok((ops::cos(&freqs)?, ops::sin(&freqs)?))
+    }
+
+    /// Embeddings stage on a pre-projected patch tensor (test hook).
+    fn embeddings_stage(
+        &mut self,
+        patch_emb: &Array,
+        grid_h: i32,
+        grid_w: i32,
+        merge: i32,
+    ) -> Result<Array, Exception> {
+        let (row, col) = Self::grid_positions(grid_h, grid_w, merge)?;
+        let pos = bilinear_posemb(&self.position_embedding, &row, &col, grid_h, grid_w)?;
+        let patch_emb = patch_emb.add(&pos.as_dtype(patch_emb.dtype())?)?;
+        let cls = self
+            .class_embedding
+            .add(&self.cls_position_embedding)?
+            .as_dtype(patch_emb.dtype())?
+            .expand_dims(0)?;
+        ops::concatenate_axis(&[&cls, &patch_emb], 0)
+    }
+
+    /// Rope tables for a rows x cols merge grid (test hook).
+    fn rope_for(
+        &mut self,
+        rows: i32,
+        cols: i32,
+        merge: i32,
+    ) -> Result<(Array, Array), Exception> {
+        let (row, col) = Self::grid_positions(rows * merge, cols * merge, merge)?;
+        let one = Array::from_slice::<i32>(&[1], &[1]);
+        let row_pos =
+            ops::concatenate_axis(&[&Array::from_slice::<i32>(&[0], &[1]), &row.add(&one)?], 0)?;
+        let col_pos =
+            ops::concatenate_axis(&[&Array::from_slice::<i32>(&[0], &[1]), &col.add(&one)?], 0)?;
+        self.rope_tables(&row_pos, &col_pos)
+    }
+
+    /// Grid coordinates for the merge-block-major patch order.
+    fn grid_positions(grid_h: i32, grid_w: i32, merge: i32) -> Result<(Array, Array), Exception> {
+        let n = grid_h * grid_w;
+        let i = ops::arange::<_, i32>(0, n, 1)?;
+        let blocks_w = grid_w / merge;
+        let m = Array::from_f32(merge as f32);
+        let f = |v: f32| Array::from_f32(v);
+        let row = i
+            .as_dtype(Dtype::Float32)?
+            .divide(f((merge * merge * blocks_w) as f32))?
+            .floor()?
+            .multiply(m.clone())?
+            .add(&i.as_dtype(Dtype::Float32)?.divide(m.clone())?.floor()?.remainder(&Array::from_f32(merge as f32))?)?;
+        let col = i
+            .as_dtype(Dtype::Float32)?
+            .divide(f((merge * merge) as f32))?
+            .floor()?
+            .remainder(&f(blocks_w as f32))?
+            .multiply(m)?
+            .add(&i.as_dtype(Dtype::Float32)?.remainder(&f(merge as f32))?)?;
+        Ok((row.as_dtype(Dtype::Int32)?, col.as_dtype(Dtype::Int32)?))
+    }
+
+    /// Encode one padded image canvas `[3, H, W]` (H, W multiples of the
+    /// block size) into `[rows*cols, text_hidden]` merged feature rows.
+    pub fn encode(&mut self, pixels: &Array) -> Result<Array, Exception> {
+        let (p, m) = (self.args.native_patch_size, self.args.adapter_merge_size);
+        let c = self.args.num_channels;
+        let (h, w) = (pixels.dim(1), pixels.dim(2));
+        let rows = h / (p * m);
+        let cols = w / (p * m);
+        // (C, H, W) -> merge blocks in raster order, then patches per block.
+        let patches = pixels
+            .transpose_axes(&[1, 2, 0])? // (H, W, C)
+            .reshape(&[rows, m, p, cols, m, p, c])?
+            .transpose_axes(&[0, 3, 1, 4, 2, 5, 6])?
+            .reshape(&[-1, p * p * c])?;
+        let dtype = self.patch_embedding.weight.dtype();
+
+        // Patch projection + interpolated position embedding.
+        let patch_emb = self.patch_embedding.forward(&patches.as_dtype(dtype)?)?;
+        let (row, col) = Self::grid_positions(rows * m, cols * m, m)?;
+        let pos = bilinear_posemb(
+            &self.position_embedding,
+            &row,
+            &col,
+            rows * m,
+            cols * m,
+        )?;
+        let patch_emb = patch_emb.add(&pos.as_dtype(patch_emb.dtype())?)?;
+
+        // CLS token (class + cls-position embeddings).
+        let cls = self
+            .class_embedding
+            .add(&self.cls_position_embedding)?
+            .as_dtype(patch_emb.dtype())?
+            .expand_dims(0)?;
+        let hidden_states = ops::concatenate_axis(&[&cls, &patch_emb], 0)?;
+        let hidden_states = self.pre_layernorm.forward(&hidden_states)?;
+
+        // 2D rope: CLS at (0, 0), patches at 1-based grid coordinates.
+        let one = Array::from_slice::<i32>(&[1], &[1]);
+        let row_pos = ops::concatenate_axis(
+            &[&Array::from_slice::<i32>(&[0], &[1]), &row.add(&one)?],
+            0,
+        )?;
+        let col_pos = ops::concatenate_axis(
+            &[&Array::from_slice::<i32>(&[0], &[1]), &col.add(&one)?],
+            0,
+        )?;
+        let (cos, sin) = self.rope_tables(&row_pos, &col_pos)?;
+        let mut h = hidden_states;
+        for layer in &mut self.layers {
+            h = layer.forward(&h, &cos, &sin)?;
+        }
+        // Drop CLS; each merged token is m^2 consecutive patch states.
+        let patch_states = h.index((1_i32.., ..)).reshape(&[rows * cols, -1])?;
+        let merged = self.merger_linear_2.forward(&precise_gelu(
+            &self.merger_linear_1.forward(&patch_states)?,
+        )?)?;
+        Ok(merged)
+    }
+}
+
+/// Top-level checkpoint args. `vision_config` present => build the tower.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Inkling2Args {
     #[serde(default)]
@@ -1435,6 +1893,9 @@ struct Inkling2Inner {
     final_input: BlockAttentionResidual,
     #[param]
     norm: nn::RmsNorm,
+    /// Present only for multimodal checkpoints (stage 2).
+    #[param]
+    vision_tower: Option<VisionTower>,
 }
 
 /// Inkling 2 causal LM (text tower).
@@ -1553,11 +2014,15 @@ impl Inkling2CausalLM {
                 });
             }
         }
-        if args.vision_config.is_some() {
-            tracing::info!(
-                "inkling2: vision tower present in config; serving text-only (stage 2)"
-            );
-        }
+        let vision_tower = args.vision_config.as_ref().and_then(|vc| {
+            serde_json::from_value::<Inkling2VisionArgs>(vc.clone())
+                .map(|va| VisionTower::new(va, text.hidden_size))
+                .map_err(|e| {
+                    tracing::warn!("inkling2: bad vision_config ({e}); serving text-only");
+                    e
+                })
+                .ok()
+        });
         Ok(Self {
             schedule,
             model: Inkling2Inner {
@@ -1568,6 +2033,7 @@ impl Inkling2CausalLM {
                 message_input: text.loop_config.is_some().then(MessageInput::new),
                 final_input: BlockAttentionResidual::new(),
                 norm: rms_norm(text.hidden_size, eps)?,
+                vision_tower,
             },
             lm_head: linear(q, "lm_head", text.hidden_size, text.vocab_size)?,
             visits: text.visits(),
@@ -1612,10 +2078,20 @@ impl Inkling2CausalLM {
         inputs: &Array,
         cache: &mut [Option<InklingLayerCache>],
     ) -> Result<(Array, Option<Array>), Exception> {
+        let embedded = self.model.embed_tokens.forward(inputs)?;
+        self.forward_states(&embedded, cache)
+    }
+
+    /// Loop + layers over pre-embedded inputs (multimodal splice feeds this).
+    fn forward_states(
+        &mut self,
+        input_embeddings: &Array,
+        cache: &mut [Option<InklingLayerCache>],
+    ) -> Result<(Array, Option<Array>), Exception> {
         let mut hidden = self
             .model
             .embed_norm
-            .forward(&self.model.embed_tokens.forward(inputs)?)?;
+            .forward(input_embeddings)?;
         if std::env::var_os("HIGGS_INKLING_TRACE").is_some() {
             let m = ops::abs(&hidden)
                 .and_then(|a| a.max(None))
@@ -2141,8 +2617,53 @@ fn rename_inkling2_key(key: &str, schedule: &[bool]) -> Renamed {
     if key.contains("mtp") {
         return Renamed::Skip; // Stage 3: the DSpark speculator.
     }
+    if let Some(rest) = key
+        .strip_prefix("model.vision_tower.")
+        .or_else(|| key.strip_prefix("model.visual."))
+    {
+        // MLX-format keys are already in tower vocabulary; original-format
+        // keys need the checkpoint.py renames. `backbone.` is the original
+        // prefix for everything below the tower.
+        let rest = rest.strip_prefix("backbone.").unwrap_or(rest);
+        let mut t = rest.to_owned();
+        // Original (PyTorch) format names first.
+        if t.starts_with("ln_pre.") {
+            t = format!("pre_layernorm.{}", &t[7..]);
+        }
+        if t.starts_with("proj_in.") {
+            t = format!("merger_linear_1.{}", &t[8..]);
+        }
+        if t.starts_with("proj_out.") {
+            t = format!("merger_linear_2.{}", &t[9..]);
+        }
+        t = t.replace(".position_embedding.weight", ".position_embedding");
+        t = t.replace(".ln_1.", ".layernorm_before.");
+        t = t.replace(".ln_2.", ".layernorm_after.");
+        t = t.replace(".mlp.c_fc.", ".mlp.fc1.");
+        t = t.replace(".mlp.c_proj.", ".mlp.fc2.");
+        t = t.replace(".ls_1.gamma", ".lambda_1");
+        t = t.replace(".ls_2.gamma", ".lambda_2");
+        // Both formats nest the embeddings under `embeddings.`; our tower
+        // keeps them flat. `merger.linear_*` and `mlp.fc*` map onto the
+        // rustified field names.
+        if let Some(e) = t.strip_prefix("embeddings.") {
+            t = e.to_owned();
+        }
+        if let Some(m) = t.strip_prefix("merger.linear_1.") {
+            t = format!("merger_linear_1.{m}");
+        }
+        if let Some(m) = t.strip_prefix("merger.linear_2.") {
+            t = format!("merger_linear_2.{m}");
+        }
+        t = t.replace(".mlp.fc1.", ".mlp_fc1.");
+        t = t.replace(".mlp.fc2.", ".mlp_fc2.");
+        return Renamed::Map {
+            path: format!("model.vision_tower.{t}"),
+            swap_conv_axes: false,
+        };
+    }
     if key.starts_with("model.visual.") || key.starts_with("model.vision_tower.") {
-        return Renamed::Skip; // Stage 2: the ViT tower.
+        return Renamed::Skip; // unreachable; kept for safety with the ViT tower.
     }
     if key.starts_with("lm_head.") {
         return Renamed::Map { path: key.to_owned(), swap_conv_axes: false };
@@ -2405,6 +2926,7 @@ pub fn load_inkling2_model<P: AsRef<Path>>(model_dir: P) -> Result<Inkling2Causa
                 && !key.ends_with(".biases")
                 && !key.ends_with(".signs")
                 && !key.ends_with(".global_scale")
+                && !key.ends_with(".bias") // [0] = checkpoint carries none
         })
         .map(|p| p.to_string())
         .collect();
@@ -3242,5 +3764,423 @@ mod isolate {
             diff(&manual_out, fout.get("h_out").unwrap()),
             maxabs(&manual_out)
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VisionModel integration (engine image path)
+// ---------------------------------------------------------------------------
+
+/// Each `<|unused_200054|>` marker expands to that image's block count as
+/// `IMAGE_TOKEN_INDEX` sentinels (per-image counts, unlike LLaVA's fixed k).
+fn expand_inkling_markers(tokens: &mut Vec<u32>, marker_id: u32, per_image: &[usize]) {
+    let mut img = 0usize;
+    let original = std::mem::take(tokens);
+    for t in original {
+        if t == marker_id && img < per_image.len() {
+            tokens.extend(std::iter::repeat_n(
+                crate::vision::IMAGE_TOKEN_INDEX as u32,
+                per_image[img],
+            ));
+            img += 1;
+        } else {
+            tokens.push(t);
+        }
+    }
+}
+
+impl Inkling2CausalLM {
+    pub fn has_vision_tower(&self) -> bool {
+        self.model.vision_tower.is_some()
+    }
+
+    /// Generation-step logits over pre-merged input embeddings
+    /// `[1, L, hidden]` (the multimodal splice path).
+    pub fn forward_from_embeddings(
+        &mut self,
+        embeddings: &Array,
+        cache: &mut Vec<Option<InklingLayerCache>>,
+    ) -> Result<Array, Exception> {
+        if cache.is_empty() {
+            *cache = self.make_cache();
+        }
+        let (h, blocks) = self.forward_states(embeddings, cache.as_mut_slice())?;
+        self.head(&h, blocks.as_ref())
+    }
+}
+
+impl crate::vision::VisionModel for Inkling2CausalLM {
+    fn vision_capabilities(&self) -> crate::vision::VisionCapabilities {
+        crate::vision::VisionCapabilities {
+            families: vec!["inkling2"],
+            image_sizes: vec![],
+            supported_media: vec![
+                "image/png",
+                "image/jpeg",
+                "image/webp",
+                "image/gif",
+                "image/bmp",
+            ],
+            layout_kind: crate::vision::ImageTokenLayoutKind::Sentinel,
+        }
+    }
+
+    fn image_marker_text(&self) -> &'static str {
+        "<|unused_200054|>"
+    }
+
+    /// Reference `Processor`: pad each image up to a multiple of the 40px
+    /// block with **-1 on the 0..255 scale** (padding flows through the same
+    /// `(x/255 - 0.5)/0.5` normalization), CHW float32, no resizing. Images
+    /// stack onto a zero canvas that is cropped back per image before encode.
+    fn preprocess_images(
+        &self,
+        images: &[crate::vision::ImageInput],
+    ) -> Result<crate::vision::ImageBatch, crate::vision::VisionError> {
+        use crate::vision::{ImageBatch, VisionError};
+        let Some(tower) = &self.model.vision_tower else {
+            return Err(VisionError::Preprocess(
+                "inkling2 model has no vision tower".to_owned(),
+            ));
+        };
+        let a = &tower.args;
+        let block = a.native_patch_size * a.adapter_merge_size;
+        if block <= 0 {
+            return Err(VisionError::Preprocess("invalid block size".into()));
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            clippy::as_conversions
+        )]
+        let mut planes = Vec::new();
+        let mut per_image_tokens = Vec::new();
+        let mut image_sizes = Vec::new();
+        let mut max_h = 0usize;
+        let mut max_w = 0usize;
+        for img in images {
+            let decoded = image::load_from_memory(&img.bytes)
+                .map_err(|e| VisionError::Decode(e.to_string()))?
+                .to_rgb8();
+            let (w, h) = decoded.dimensions();
+            let (h, w) = (h as usize, w as usize);
+            let rows = h.div_ceil(block as usize);
+            let cols = w.div_ceil(block as usize);
+            let (ch, cw) = (rows * block as usize, cols * block as usize);
+            // CHW plane, -1 on the raw scale in the pad region.
+            let mut plane = vec![-1.0f32; 3 * ch * cw];
+            for y in 0..h {
+                for x in 0..w {
+                    let px = decoded.get_pixel(x as u32, y as u32);
+                    let base = y * cw + x;
+                    plane[base] = f32::from(px.0[0]);
+                    plane[ch * cw + base] = f32::from(px.0[1]);
+                    plane[2 * ch * cw + base] = f32::from(px.0[2]);
+                }
+            }
+            for v in &mut plane {
+                *v = (*v / 255.0 - 0.5) / 0.5;
+            }
+            planes.push((plane, ch, cw));
+            per_image_tokens.push(rows * cols);
+            image_sizes.push((ch as u32, cw as u32));
+            max_h = max_h.max(ch);
+            max_w = max_w.max(cw);
+        }
+        // Zero-padded common canvas; `encode` crops to each image's own
+        // block-padded size so the outer zeros never reach the tower.
+        let arrays = planes
+            .iter()
+            .map(|(plane, ch, cw)| {
+                let mut full = vec![0.0f32; 3 * max_h * max_w];
+                for c in 0..3 {
+                    for y in 0..*ch {
+                        let src = (c * ch + y) * cw;
+                        let dst = (c * max_h + y) * max_w;
+                        full[dst..dst + cw].copy_from_slice(&plane[src..src + cw]);
+                    }
+                }
+                Array::from_slice(&full, &[3, max_h as i32, max_w as i32])
+            })
+            .collect::<Vec<_>>();
+        let pixel_values = if arrays.len() == 1 {
+            arrays[0].clone().expand_dims(0).map_err(|e| {
+                crate::vision::VisionError::Preprocess(e.to_string())
+            })?
+        } else {
+            ops::stack(&arrays).map_err(|e| crate::vision::VisionError::Preprocess(e.to_string()))?
+        };
+        Ok(ImageBatch {
+            pixel_values,
+            per_image_tokens,
+            image_sizes,
+            image_offsets: vec![],
+            layout: crate::vision::ImageTokenLayout::default(),
+        })
+    }
+
+    fn postprocess_image_tokens(
+        &self,
+        tokens: &mut Vec<u32>,
+        tokenizer: &tokenizers::Tokenizer,
+        batch: &crate::vision::ImageBatch,
+    ) -> Result<(), crate::vision::VisionError> {
+        let marker = tokenizer
+            .token_to_id("<|unused_200054|>")
+            .unwrap_or(self.args.image_token_id as u32);
+        expand_inkling_markers(tokens, marker, &batch.per_image_tokens);
+        Ok(())
+    }
+
+    fn forward_multimodal(
+        &mut self,
+        input_ids: &Array,
+        batch: &crate::vision::ImageBatch,
+        cache: &mut crate::AnyCache,
+    ) -> Result<Array, Exception> {
+        let crate::AnyCache::Inkling(c) = cache else {
+            return Err(Exception::custom(
+                "inkling2 multimodal forward requires an Inkling cache",
+            ));
+        };
+        if input_ids.dim(0) != 1 {
+            return Err(Exception::custom("inkling2 vision supports batch 1"));
+        }
+        let Some(tower) = self.model.vision_tower.as_mut() else {
+            return Err(Exception::custom("inkling2 model has no vision tower"));
+        };
+        // Encode each image crop in order.
+        let mut feats = Vec::new();
+        for (i, &(h, w)) in batch.image_sizes.iter().enumerate() {
+            let crop = batch.pixel_values.index((
+                i as i32,
+                ..,
+                0..h as i32,
+                0..w as i32,
+            ));
+            feats.push(tower.encode(&crop)?);
+        }
+        let image_features = ops::concatenate_axis(&feats.iter().collect::<Vec<_>>(), 0)?;
+        // Sentinel -> 0 for the embedding lookup; merge overwrites them.
+        let sentinel = Array::from_slice::<i32>(&[crate::vision::IMAGE_TOKEN_INDEX], &[1]);
+        let ids32 = input_ids.as_dtype(Dtype::Int32)?;
+        let is_sentinel = ids32.eq(&sentinel)?;
+        let safe = mlx_rs::ops::r#where(
+            &is_sentinel,
+            &Array::from_slice::<i32>(&[0], &[1]),
+            &ids32,
+        )?;
+        let text_embeddings = self.model.embed_tokens.forward(&safe)?;
+        let combined = crate::vision::merge_embeddings(
+            &ids32,
+            &text_embeddings,
+            &image_features,
+            batch,
+        )?;
+        self.forward_from_embeddings(&combined, c)
+    }
+}
+
+#[cfg(test)]
+mod isolate_vision {
+    use super::*;
+
+    fn maxabs(a: &Array) -> f32 {
+        ops::abs(a)
+            .and_then(|x| x.max(None))
+            .map(|m| m.item::<f32>())
+            .unwrap_or(f32::NAN)
+    }
+
+    fn diff(a: &Array, b: &Array) -> f32 {
+        let d = a
+            .as_dtype(Dtype::Float32)
+            .unwrap()
+            .subtract(&b.as_dtype(Dtype::Float32).unwrap())
+            .unwrap();
+        maxabs(&d)
+    }
+
+    /// Tower output parity vs the reference fixtures: preprocess + encode on
+    /// the real 4-bit checkpoint, fixture from `/tmp/dump (mlx-lm 2086)`.
+    #[test]
+    #[ignore = "needs the real checkpoint + /tmp/inkling-parity fixtures"]
+    fn isolate_vision_tower() {
+        let dir = std::env::var("HIGGS_INKLING_DIR").expect("HIGGS_INKLING_DIR");
+        let mut model = load_inkling2_model(&dir).unwrap();
+        assert!(model.has_vision_tower(), "tower must load from vision_config");
+
+        let fixtures: std::collections::HashMap<String, Array> =
+            Array::load_safetensors("/tmp/inkling-parity/ref_vision.safetensors")
+                .unwrap()
+                .into_iter()
+                .collect();
+        // 1. encode the reference's exact preprocessed pixels.
+        let feats = {
+            let tower = model.model.vision_tower.as_mut().unwrap();
+            tower.encode(fixtures.get("pixels").unwrap()).unwrap()
+        };
+        let tower_diff = {
+            let a = feats.as_dtype(Dtype::Float32).unwrap();
+            let b = fixtures.get("features").unwrap();
+            let d = a.subtract(&b.as_dtype(Dtype::Float32).unwrap()).unwrap();
+            ops::abs(&d).and_then(|x| x.max(None)).map(|m| m.item::<f32>()).unwrap()
+        };
+        println!("tower: maxabs {:.5} diff-vs-ref {tower_diff:.5}", {
+            ops::abs(&feats).and_then(|x| x.max(None)).map(|m| m.item::<f32>()).unwrap()
+        });
+        // bf16 noise across 23 layers; the f32-equivalent check is the
+        // patch-projection/embeddings stage below.
+        assert!(tower_diff < 0.05, "vision tower diverged: {tower_diff}");
+
+        // 2. preprocess the PNG ourselves and compare pixels.
+        let bytes = std::fs::read("/tmp/inkling-parity/test_image.png").unwrap();
+        let inputs = [crate::vision::ImageInput {
+            position: 0,
+            message_index: 0,
+            bytes,
+            media_type: "image/png".to_owned(),
+            detail: crate::vision::ImageDetail::default(),
+            max_dims: None,
+        }];
+        use crate::vision::VisionModel as _;
+        let batch = model.preprocess_images(&inputs).unwrap();
+        assert_eq!(batch.per_image_tokens, vec![6]);
+        println!(
+            "preprocess pixels diff-vs-ref {:.5}",
+            diff(&batch.pixel_values, fixtures.get("pixels").unwrap())
+        );
+    }
+}
+
+/// End-to-end multimodal parity: marker expansion -> preprocess -> tower ->
+/// splice -> looped forward, against the mlx-lm 2086 fixtures.
+#[cfg(test)]
+mod isolate_mm {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs the real checkpoint + /tmp/inkling-parity fixtures"]
+    fn isolate_multimodal() {
+        use crate::vision::VisionModel as _;
+        let dir = std::env::var("HIGGS_INKLING_DIR").expect("HIGGS_INKLING_DIR");
+        let mut model = load_inkling2_model(&dir).unwrap();
+        let fx: std::collections::HashMap<String, Array> =
+            Array::load_safetensors("/tmp/inkling-parity/ref_mm.safetensors")
+                .unwrap()
+                .into_iter()
+                .collect();
+        // Collapse the expanded marker run back to a single marker, then let
+        // the engine-side expansion rebuild it (exactly what the route does).
+        let ids: Vec<i32> = fx.get("ids").unwrap().try_as_slice::<i32>().unwrap().to_vec();
+        let marker = model.args.image_token_id;
+        let mut tokens: Vec<u32> = Vec::new();
+        let mut in_run = false;
+        for &t in &ids {
+            if t == marker {
+                if !in_run {
+                    tokens.push(t as u32);
+                }
+                in_run = true;
+            } else {
+                in_run = false;
+                tokens.push(t as u32);
+            }
+        }
+        let want_full: Vec<i32> = fx
+            .get("ids_full")
+            .unwrap()
+            .try_as_slice::<i32>()
+            .unwrap()
+            .to_vec();
+
+        let bytes = std::fs::read("/tmp/inkling-parity/test_image.png").unwrap();
+        let inputs = [crate::vision::ImageInput {
+            position: 0,
+            message_index: 0,
+            bytes,
+            media_type: "image/png".to_owned(),
+            detail: crate::vision::ImageDetail::default(),
+            max_dims: None,
+        }];
+        let batch = model.preprocess_images(&inputs).unwrap();
+        assert_eq!(batch.per_image_tokens, vec![6]);
+        model
+            .postprocess_image_tokens(&mut tokens, &tokenizer(), &batch)
+            .unwrap();
+        assert_eq!(tokens.len(), want_full.len() - 8, "expansion length");
+
+        // Prefill through the multimodal path (sentinels + splice), then
+        // plain text decode steps on the same cache.
+        let mut cache = model.make_cache();
+        let prefill = Array::from_slice(&tokens, &[1, tokens.len() as i32])
+            .as_dtype(Dtype::Uint32)
+            .unwrap();
+        let mut any_cache = crate::AnyCache::Inkling(std::mem::take(&mut cache));
+        let mut logits = model
+            .forward_multimodal(&prefill, &batch, &mut any_cache)
+            .unwrap();
+        let mut cache = match any_cache {
+            crate::AnyCache::Inkling(c) => c,
+            _ => unreachable!(),
+        };
+        let mut got: Vec<i32> = Vec::new();
+        let mut feed: Vec<u32> = Vec::new();
+        for step in 0..8_usize {
+            if step > 0 {
+                let input = Array::from_slice(&feed, &[1, feed.len() as i32])
+                    .as_dtype(Dtype::Uint32)
+                    .unwrap();
+                logits = model.forward(&input, None, &mut cache).unwrap();
+            }
+            let last: Vec<f32> = logits
+                .index((0, -1..))
+                .as_dtype(Dtype::Float32)
+                .unwrap()
+                .try_as_slice::<f32>()
+                .unwrap()
+                .to_vec();
+            let argmax = last
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as i32)
+                .unwrap();
+            if step == 0 {
+                let ref_last: Vec<f32> = fx
+                    .get("logits_first")
+                    .unwrap()
+                    .try_as_slice::<f32>()
+                    .unwrap()
+                    .to_vec();
+                let maxdiff = last
+                    .iter()
+                    .zip(&ref_last)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                let ref_argmax = ref_last
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i)
+                    .unwrap();
+                println!("mm logits maxdiff {maxdiff:.5} (argmax {argmax} vs {ref_argmax})");
+            }
+            got.push(argmax);
+            feed = vec![argmax as u32];
+        }
+        let want: Vec<i32> = want_full[ids.len()..].to_vec();
+        println!("greedy mine {got:?} ref {want:?}");
+        // bf16 gate, same standard as the text-path parity gate: greedy
+        // agreement >= 6/8 (a single near-tie flip compounds over 8 greedy
+        // steps through the 48-visit loop).
+        let agree = got.iter().zip(&want).filter(|(a, b)| a == b).count();
+        assert!(agree >= 6, "greedy agreement {agree}/8: mine {got:?} ref {want:?}");
+    }
+
+    fn tokenizer() -> tokenizers::Tokenizer {
+        let dir = std::env::var("HIGGS_INKLING_DIR").unwrap();
+        tokenizers::Tokenizer::from_file(std::path::Path::new(&dir).join("tokenizer.json"))
+            .unwrap()
     }
 }

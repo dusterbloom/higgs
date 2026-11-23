@@ -1621,6 +1621,7 @@ impl AnyModel {
             // loaded (`disable_vision` leaves a text-only model).
             Self::LlavaQwen2(m) => m.has_vision().then_some(m),
             Self::QwenVl(m) => m.has_vision().then_some(m),
+            Self::Inkling2(m) => m.has_vision_tower().then_some(m),
             // Gemma 3/4 are vision-capable only when a vision tower was loaded
             // (multimodal checkpoints); text-only variants report `None`.
             Self::Gemma3(m) => m.has_vision_tower().then_some(m),
@@ -1644,6 +1645,7 @@ impl AnyModel {
         match self {
             Self::LlavaQwen2(m) => m.has_vision().then_some(m),
             Self::QwenVl(m) => m.has_vision().then_some(m),
+            Self::Inkling2(m) => m.has_vision_tower().then_some(m),
             // Gemma 3/4 are vision-capable only when a vision tower was loaded.
             Self::Gemma3(m) => m.has_vision_tower().then_some(m),
             Self::Gemma4(m) => m.has_vision_tower().then_some(m),
