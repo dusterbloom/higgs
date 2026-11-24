@@ -129,6 +129,28 @@ impl FastKernel {
         source: &CStr,
         header: &CStr,
     ) -> Self {
+        Self::with_layout(name, inputs, outputs, source, header, true)
+    }
+
+    pub(crate) fn new_strided(
+        name: &CStr,
+        inputs: &[&CStr],
+        outputs: &[&CStr],
+        source: &CStr,
+        header: &CStr,
+    ) -> Self {
+        Self::with_layout(name, inputs, outputs, source, header, false)
+    }
+
+    #[allow(unsafe_code)]
+    fn with_layout(
+        name: &CStr,
+        inputs: &[&CStr],
+        outputs: &[&CStr],
+        source: &CStr,
+        header: &CStr,
+        contiguous: bool,
+    ) -> Self {
         let (input_names, output_names) = (cstr_vec(inputs), cstr_vec(outputs));
         // SAFETY: all pointers are valid C strings / vectors for the call; the
         // name vectors are copied by MLX and freed right after.
@@ -139,7 +161,7 @@ impl FastKernel {
                 output_names,
                 source.as_ptr(),
                 header.as_ptr(),
-                true,
+                contiguous,
                 false,
             );
             mlx_sys::mlx_vector_string_free(input_names);

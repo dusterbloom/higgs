@@ -902,6 +902,14 @@ impl MlxRuntimeTuning {
         let resolved_profile = resolve_profile_from_metadata(requested_profile, &metadata);
         let mut tuning = Self::from_profile(requested_profile, resolved_profile, &metadata);
 
+        if metadata.model_type.as_deref() == Some("inkling2")
+            && metadata.hidden_size == Some(2304)
+            && metadata.num_hidden_layers == Some(24)
+        {
+            tuning.chunked_prefill_threshold = 2048;
+            tuning.chunked_prefill_chunk_size = 1024;
+        }
+
         tuning.chunked_prefill_threshold = parse_positive_chunked_prefill_value(
             std::env::var("HIGGS_CHUNKED_PREFILL_THRESHOLD")
                 .ok()
@@ -2500,6 +2508,22 @@ mod tests {
             std::io::Error::other(format!("failed to serialize JSON fixture: {error}"))
         })?;
         fs::write(path, bytes)
+    }
+
+    #[test]
+    fn inkling_mini_prefill_defaults_are_model_specific() -> std::io::Result<()> {
+        let temp = TempDir::new().map_err(std::io::Error::other)?;
+        write_json(
+            &temp.path().join("config.json"),
+            &serde_json::json!({
+                "model_type": "inkling2_loop",
+                "text_config": {"hidden_size": 2304, "num_hidden_layers": 24}
+            }),
+        )?;
+        let tuning = MlxRuntimeTuning::from_model_dir(temp.path(), RequestedMlxProfile::Auto);
+        assert_eq!(tuning.chunked_prefill_threshold(), 2048);
+        assert_eq!(tuning.chunked_prefill_chunk_size(), 1024);
+        Ok(())
     }
 
     #[test]

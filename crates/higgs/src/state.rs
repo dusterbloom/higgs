@@ -1856,6 +1856,18 @@ fn build_capacity_facts_from_measurements(
         .map_err(|error| format!("failed to parse model config: {error}"))?;
     let architectural_max_tokens = config_u64(&model_json, "max_position_embeddings")
         .filter(|tokens| *tokens > 0)
+        .or_else(|| {
+            let family = model_json.get("model_type")?.as_str()?;
+            if higgs_models::registry::runtime_family(family) == "inkling2" {
+                model_json
+                    .get("text_config")?
+                    .get("model_max_length")?
+                    .as_u64()
+                    .filter(|tokens| *tokens > 0)
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| "model config lacks a positive max_position_embeddings".to_owned())?;
     if model_cfg.max_context_tokens == 0 {
         return Err("max_context_tokens must be greater than zero".to_owned());
@@ -2386,6 +2398,30 @@ mod tests {
         assert_eq!(facts.guaranteed_retained_sessions, 1);
         assert_eq!(facts.retained_session_tokens, 28_672);
         assert!(facts.retained_bytes_per_token > 0);
+    }
+
+    #[test]
+    fn inkling_capacity_uses_text_model_max_length() {
+        let model = tempfile::tempdir().unwrap();
+        std::fs::write(
+            model.path().join("config.json"),
+            br#"{"model_type":"inkling2_loop","text_config":{"model_max_length":1048576}}"#,
+        )
+        .unwrap();
+        let facts = build_capacity_facts_from_measurements(
+            "inkling",
+            model.path(),
+            &ModelConfig::default(),
+            &HiggsConfig::default(),
+            ModelContentIdentity {
+                fingerprint: "sha256:inkling".to_owned(),
+                artifact_bytes: 1,
+            },
+            crate::capacity::CacheCapabilities::SIMPLE,
+        )
+        .unwrap();
+        assert_eq!(facts.architectural_max_tokens, 1_048_576);
+        assert_eq!(facts.configured_total_token_ceiling, Some(65_536));
     }
 
     #[test]

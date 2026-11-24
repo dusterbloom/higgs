@@ -52,7 +52,10 @@ use mlx_rs::{
     macros::ModuleParameters,
     module::{Module, ModuleParameters, ModuleParametersExt, Param},
     nn,
-    ops::{self, indexing::IndexOp},
+    ops::{
+        self,
+        indexing::{IndexOp, TryIndexMutOp},
+    },
 };
 use serde::Deserialize;
 
@@ -63,6 +66,13 @@ use crate::{
     quant_mode::{QuantMode, gather_qmm_mode},
     qwen3_next::{QEmbedding, QLinear},
 };
+
+#[path = "inkling2_decode_attention.rs"]
+mod decode_attention;
+#[path = "inkling2_moe_kernels.rs"]
+mod moe_kernels;
+#[path = "inkling2_verify_experts.rs"]
+mod verify_experts;
 
 // ---------------------------------------------------------------------------
 // Args
@@ -221,15 +231,15 @@ impl Inkling2VisionArgs {
 /// Dense linear whose bias is an empty `[0]` placeholder when the checkpoint
 /// carries none (the same convention as `QLinear`'s aux params).
 #[derive(Debug, Clone, ModuleParameters)]
-struct VisLinear {
+pub(crate) struct VisLinear {
     #[param]
-    weight: Param<Array>,
+    pub(crate) weight: Param<Array>,
     #[param]
-    bias: Param<Array>,
+    pub(crate) bias: Param<Array>,
 }
 
 impl VisLinear {
-    fn new(out: i32, input: i32, bias: bool) -> Self {
+    pub(crate) fn new(out: i32, input: i32, bias: bool) -> Self {
         let _ = (out, input, bias); // shapes come from the checkpoint
         Self {
             weight: empty_param(),
@@ -238,7 +248,7 @@ impl VisLinear {
         }
     }
 
-    fn forward(&self, x: &Array) -> Result<Array, Exception> {
+    pub(crate) fn forward(&self, x: &Array) -> Result<Array, Exception> {
         let dtype = x.dtype();
         let w = self.weight.as_dtype(dtype)?.transpose_axes(&[1, 0])?; // [in, out]
         let mut y = x.matmul(&w)?;
@@ -1114,6 +1124,8 @@ struct Attention {
     scale: f32,
     k_clip_threshold: f32,
     eps: f32,
+    fused_prefill: bool,
+    fused_decode: bool,
 }
 
 /// Which KV store an attention writes through.
@@ -1194,6 +1206,10 @@ impl Attention {
             scale: 1.0 / (f64::from(head_dim) as f32).sqrt(),
             k_clip_threshold: args.qk_l2_clip_threshold,
             eps: args.rms_norm_eps,
+            fused_prefill: std::env::var_os("HIGGS_INKLING_FUSED_PREFILL")
+                .map_or_else(|| inkling_mini_prefill_default(args), |value| value == "1"),
+            fused_decode: std::env::var_os("HIGGS_INKLING_FUSED_DECODE")
+                .map_or_else(|| inkling_mini_prefill_default(args), |value| value == "1"),
         })
     }
 
@@ -1298,8 +1314,46 @@ impl Attention {
         let (b, hq, l, d) = (q.dim(0), q.dim(1), q.dim(2), q.dim(3));
         let s = k.dim(2);
         let hkv = k.dim(1);
-        let gq = hq / hkv;
         let r_ext = pos_bias.dim(3);
+
+        if self.fused_decode
+            && b == 1
+            && l == 1
+            && d == 128
+            && (1..=kv_offset).contains(&s)
+            && hkv > 0
+            && hq % hkv == 0
+            && k.shape() == v.shape()
+            && q.dtype() == Dtype::Float32
+            && k.dtype() == Dtype::Float32
+            && v.dtype() == Dtype::Bfloat16
+            && matches!(
+                mlx_rs::Device::try_default().and_then(|device| device.get_type()),
+                Ok(mlx_rs::DeviceType::Gpu)
+            )
+        {
+            return decode_attention::forward(q, k, v, pos_bias, sinks, self.scale, self.sliding_window);
+        }
+
+        // The Metal kernel assumes the query rows are the final L keys and
+        // that the cache is presented in chronological order without padding.
+        if l > 1
+            && l <= s
+            && s <= kv_offset
+            && d == 128
+            // Q and K are promoted by l2_clip even on a BF16 checkpoint.
+            // V retains the model dtype, so it selects the BF16 path.
+            && v.dtype() == Dtype::Bfloat16
+            && q.dtype() == Dtype::Float32
+            && k.dtype() == q.dtype()
+            && self.fused_prefill
+            && matches!(
+                mlx_rs::Device::try_default().and_then(|device| device.get_type()),
+                Ok(mlx_rs::DeviceType::Gpu)
+            )
+        {
+            return fused_relative_attention(q, k, v, pos_bias, sinks, self.scale, self.sliding_window);
+        }
 
         // Zero key/value column carrying the sink logit through the mask
         // Absolute positions. Keys are temporal: [offset-S, offset).
@@ -1378,6 +1432,65 @@ impl Attention {
         }
         ops::concatenate_axis(&outputs.iter().collect::<Vec<_>>(), 2)
     }
+}
+
+/// Tiled attention for BF16 models with clipped FP32 queries and keys. The
+/// sink initializes the online softmax denominator and adds no value.
+fn fused_relative_attention(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    bias: &Array,
+    sinks: &Array,
+    scale: f32,
+    window: i32,
+) -> Result<Array, Exception> {
+    use crate::metal_kernel::{FastKernel, TemplateArg};
+    use std::{ffi::CString, sync::OnceLock};
+
+    static KERNEL: OnceLock<FastKernel> = OnceLock::new();
+    let kernel = KERNEL.get_or_init(|| {
+        let source = CString::new(include_str!("inkling2_relative_attention.metal"))
+            .expect("Metal source has no interior NUL");
+        FastKernel::new(
+            c"inkling2_relative_attention",
+            &[c"q", c"k", c"v", c"rel", c"sinks", c"sizes", c"scale"],
+            &[c"out"],
+            &source,
+            c"#include <metal_simdgroup>\n#include <metal_simdgroup_matrix>\n",
+        )
+    });
+    const ROWS: i32 = 32;
+    const THREADS: i32 = 128;
+    let (batch, heads, queries, dim) = (q.dim(0), q.dim(1), q.dim(2), q.dim(3));
+    let sizes = Array::from_slice(&[queries, k.dim(2)], &[2]);
+    let scale = Array::from_f32(scale);
+    let bias = bias.as_dtype(q.dtype())?;
+    let outputs = kernel.apply(
+        &[q, k, v, &bias, sinks, &sizes, &scale],
+        &[
+            TemplateArg::Dtype(c"T", q.dtype()),
+            TemplateArg::Dtype(c"V", v.dtype()),
+            TemplateArg::Int(c"D", dim),
+            TemplateArg::Int(c"HQ", heads),
+            TemplateArg::Int(c"HKV", k.dim(1)),
+            TemplateArg::Int(c"R", bias.dim(3)),
+            TemplateArg::Int(c"WINDOW", window),
+            TemplateArg::Int(c"BQ", ROWS),
+            TemplateArg::Int(c"TG", THREADS),
+        ],
+        [((queries - 1) / ROWS + 1) * THREADS, heads, batch],
+        [THREADS, 1, 1],
+        &[(&[batch, heads, queries, dim], q.dtype())],
+    )?;
+    outputs
+        .into_iter()
+        .next()
+        .ok_or_else(|| Exception::custom("Inkling fused attention returned no output"))
+}
+
+fn inkling_mini_prefill_default(args: &Inkling2TextArgs) -> bool {
+    args.hidden_size == 2304 && args.num_hidden_layers == 24 && args.loop_config.is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -1498,6 +1611,8 @@ struct SparseMoeBlock {
     route_scale: f32,
     gate_softcap: f32,
     up_softcap: f32,
+    sorted_experts: bool,
+    fused_epilogues: bool,
 }
 
 impl SparseMoeBlock {
@@ -1519,18 +1634,26 @@ impl SparseMoeBlock {
             route_scale: args.route_scale,
             gate_softcap: args.mlp_gate_softcap,
             up_softcap: args.mlp_up_softcap,
+            sorted_experts: std::env::var_os("HIGGS_INKLING_SORTED_EXPERTS")
+                .map_or_else(|| inkling_mini_prefill_default(args), |value| value == "1"),
+            fused_epilogues: std::env::var_os("HIGGS_INKLING_FUSED_MOE")
+                .map_or_else(|| inkling_mini_prefill_default(args), |value| value == "1"),
         })
     }
 
     /// Select on `sigmoid(logits) + bias`, weight by the unbiased sigmoid
     /// scores (renormalized), scale by `route_scale`.
-    fn route(&self, x: &Array) -> Result<(Array, Array), Exception> {
+    fn route(&self, x: &Array, fuse_weights: bool) -> Result<(Array, Array), Exception> {
         let x32 = x.as_dtype(Dtype::Float32)?;
         let logits = x32.matmul(&self.gate.weight.transpose_axes(&[1, 0])?)?;
         let scores = nn::sigmoid(&logits)?;
         let biased = scores.add(&self.gate.e_score_correction_bias)?;
         let k = self.top_k;
         let inds = ops::argpartition_axis(&biased, -k, -1)?.index((.., .., -k..));
+        if fuse_weights && scores.dtype() == Dtype::Float32 && inds.dtype() == Dtype::Uint32 {
+            let weights = moe_kernels::route_weights(&scores, &inds, self.route_scale)?;
+            return Ok((inds, weights));
+        }
         let mut weights = scores.take_along_axis(&inds, -1)?;
         let denom = weights
             .sum_axes(&[-1], true)?
@@ -1543,49 +1666,131 @@ impl SparseMoeBlock {
     }
 
     fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
-        let (inds, weights) = self.route(x)?;
         let (b, l, d) = (x.dim(0), x.dim(1), x.dim(2));
         let k = self.top_k;
-        let x_exp = x.reshape(&[b, l, 1, 1, d])?;
+        let rows = b * l * k;
+        let sorted = rows >= 64 && self.sorted_experts;
+        static FUSED_DECODE_MOE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let decode_epilogue = b == 1 && l == 1 && *FUSED_DECODE_MOE.get_or_init(|| {
+            std::env::var_os("HIGGS_INKLING_FUSED_DECODE_MOE").is_none_or(|value| value == "1")
+        });
+        let fuse_epilogue = self.fused_epilogues
+            && (sorted || decode_epilogue)
+            && k == 8
+            && x.dtype() == Dtype::Bfloat16
+            && matches!(
+                mlx_rs::Device::try_default().and_then(|device| device.get_type()),
+                Ok(mlx_rs::DeviceType::Gpu)
+            );
+        let (inds, weights) = self.route(x, fuse_epilogue && !sorted)?;
+        let (x_exp, inds, restore, [gb, gl, gk]) = if sorted {
+            // Keep rows for the same expert together through both projections
+            // so the packed matmul can reuse weight tiles.
+            let flat = inds.reshape(&[rows])?;
+            let order = ops::argsort_axis(&flat, 0)?;
+            let inverse = ops::argsort_axis(&order, 0)?;
+            let top_k = u32::try_from(k).map_err(|_| Exception::custom("invalid Inkling top-k"))?;
+            let token_rows = order.floor_divide(&Array::from_slice(&[top_k], &[1]))?;
+            let x_sorted = x.reshape(&[b * l, d])?.take_axis(&token_rows, 0)?;
+            (
+                x_sorted.reshape(&[1, rows, 1, 1, d])?,
+                flat.take_axis(&order, 0)?.reshape(&[1, rows, 1])?,
+                Some(inverse),
+                [1, rows, 1],
+            )
+        } else {
+            (x.reshape(&[b, l, 1, 1, d])?, inds, None, [b, l, k])
+        };
         let gu = &self.experts.gate_up_proj;
-        let gate_up_raw = gather_qmm_mode(
-            &x_exp,
-            &gu.weight,
-            &gu.scales,
-            &gu.biases,
-            &inds,
-            true,
-            gu.group_size,
-            gu.bits,
-            gu.mode,
-            false,
-        )?
-        .squeeze_axes(&[-2])?; // [B, L, k, 2*I]
-        let gate_up = gu.scale_by_global(&gate_up_raw, &inds)?; // f32
-        // Rows alternate gate/up within each expert (reference `0::2`/`1::2`):
-        // reshape to [.., k, I, 2] and take even/odd — NOT [k, 2, I] blocks.
-        let gate_up = gate_up.reshape(&[b, l, k, -1, 2])?;
-        let gate = gate_up.index((.., .., .., .., 0));
-        let up = gate_up.index((.., .., .., .., 1));
-        let activated = softcapped_swiglu(&gate, &up, self.gate_softcap, self.up_softcap)?;
-        let activated = activated
-            .as_dtype(x.dtype())?
-            .reshape(&[b, l, k, 1, -1])?;
         let dp = &self.experts.down_proj;
-        let down_raw = gather_qmm_mode(
-            &activated,
-            &dp.weight,
-            &dp.scales,
-            &dp.biases,
-            &inds,
-            true,
-            dp.group_size,
-            dp.bits,
-            dp.mode,
-            false,
-        )?
-        .squeeze_axes(&[-2])?; // [B, L, k, D]
+        static VERIFY_REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let verify_reuse = !sorted && b == 1 && l == 4 && k == 8 && d == 2304
+            && x.dtype() == Dtype::Bfloat16
+            && inds.dtype() == Dtype::Uint32
+            && gu.mode == QuantMode::NvFp4
+            && dp.mode == QuantMode::NvFp4
+            && gu.weight.shape() == [128, 2304, 288]
+            && gu.scales.shape() == [128, 2304, 144]
+            && dp.weight.shape() == [128, 2304, 144]
+            && dp.scales.shape() == [128, 2304, 72]
+            && *VERIFY_REUSE.get_or_init(|| {
+                std::env::var_os("HIGGS_INKLING_VERIFY_EXPERT_REUSE")
+                    .is_none_or(|value| value == "1")
+            })
+            && matches!(
+                mlx_rs::Device::try_default().and_then(|device| device.get_type()),
+                Ok(mlx_rs::DeviceType::Gpu)
+            );
+        let reuse_plan = verify_reuse
+            .then(|| verify_experts::RoutePlan::prepare(&inds))
+            .transpose()?;
+        let gate_up_raw = if let Some(plan) = &reuse_plan {
+            plan.project(&x_exp, &gu.weight, &gu.scales, false)?
+        } else {
+            gather_qmm_mode(
+                &x_exp,
+                &gu.weight,
+                &gu.scales,
+                &gu.biases,
+                &inds,
+                true,
+                gu.group_size,
+                gu.bits,
+                gu.mode,
+                sorted,
+            )?
+            .squeeze_axes(&[-2])?
+        }; // [B, L, k, 2*I]
+        let fused_moe = fuse_epilogue
+            && gate_up_raw.dtype() == Dtype::Bfloat16
+            && inds.dtype() == Dtype::Uint32
+            && weights.dtype() == Dtype::Float32
+            && restore.as_ref().is_none_or(|indices| indices.dtype() == Dtype::Uint32);
+        let activated = if fused_moe {
+            moe_kernels::activate(
+                &gate_up_raw, &inds, &gu.global_scale, self.gate_softcap, self.up_softcap,
+            )?
+        } else {
+            let gate_up = gu.scale_by_global(&gate_up_raw, &inds)?; // f32
+            // Rows alternate gate/up within each expert (reference `0::2`/`1::2`):
+            // reshape to [.., k, I, 2] and take even/odd — NOT [k, 2, I] blocks.
+            let gate_up = gate_up.reshape(&[gb, gl, gk, -1, 2])?;
+            let gate = gate_up.index((.., .., .., .., 0));
+            let up = gate_up.index((.., .., .., .., 1));
+            softcapped_swiglu(&gate, &up, self.gate_softcap, self.up_softcap)?
+        }
+        .as_dtype(x.dtype())?
+        .reshape(&[gb, gl, gk, 1, -1])?;
+        let down_raw = if let Some(plan) = &reuse_plan {
+            plan.project(&activated, &dp.weight, &dp.scales, true)?
+        } else {
+            gather_qmm_mode(
+                &activated,
+                &dp.weight,
+                &dp.scales,
+                &dp.biases,
+                &inds,
+                true,
+                dp.group_size,
+                dp.bits,
+                dp.mode,
+                sorted,
+            )?
+            .squeeze_axes(&[-2])?
+        }; // [B, L, k, D]
+        if fused_moe {
+            return moe_kernels::combine(
+                &down_raw, &inds, &dp.global_scale, restore.as_ref(), &weights,
+            );
+        }
         let down = dp.scale_by_global(&down_raw, &inds)?; // f32
+        let down = if let Some(inverse) = restore {
+            down.reshape(&[rows, d])?
+                .take_axis(&inverse, 0)?
+                .reshape(&[b, l, k, d])?
+        } else {
+            down
+        };
         // Weighted expert sum in f32, cast once at the end (reference order).
         down.multiply(&weights.expand_dims(-1)?)?
             .sum_axes(&[-2], false)?
@@ -1677,54 +1882,91 @@ struct GlobalLayer {
 #[derive(Debug, Clone, Default)]
 pub struct InklingConvState {
     windows: [Option<Array>; 4],
+    verify_windows: Option<[Option<Array>; 4]>,
 }
 
-/// Bounded KV cache for sliding layers: keeps the last `max_size` entries in
-/// temporal order. Concat + trim per step — the reference's in-place ring is
-/// a perf follow-up, not a semantics difference (offset stays absolute).
+/// Bounded sliding KV. The chronological view can start inside an
+/// append buffer so steady decode avoids copying the retained window.
 #[derive(Debug, Clone, Default)]
 pub struct InklingRotatingCache {
     keys: Option<Array>,
     values: Option<Array>,
+    start: i32,
+    end: i32,
     offset: i32,
     max_size: i32,
+    use_slab: bool,
 }
 
 impl InklingRotatingCache {
     fn new(max_size: i32) -> Self {
-        Self { keys: None, values: None, offset: 0, max_size }
+        Self {
+            max_size,
+            ..Self::default()
+        }
     }
 
-    /// Append `[B, Hkv, L, D]` and return the retained keys/values in
-    /// temporal order.
+    /// Retain the last max_size - 1 old rows before adding a chunk.
+    /// Each query in the chunk then applies its own sliding-window mask.
     fn update_and_fetch(
         &mut self,
         keys: Array,
         values: Array,
     ) -> Result<(Array, Array), Exception> {
-        // MLX `RotatingKVCache` semantics: trim `pre - max_size + 1` rows
-        // BEFORE appending, so one update never shrinks below `max_size` —
-        // a single L-token prefill keeps all L keys and the window mask does
-        // the limiting; eviction only drops rows the next update can no
-        // longer see ("every token gets at least max_size context").
+        const SPARE_ROWS: i32 = 256;
         let added = keys.dim(2);
-        let pre = self.keys.as_ref().map_or(0, |k| k.dim(2));
-        let drop = (pre - self.max_size + 1).max(0);
-        let (k, v) = match (&self.keys, &self.values) {
-            (Some(pk), Some(pv)) => {
-                let pk = pk.index((.., .., drop.., ..));
-                let pv = pv.index((.., .., drop.., ..));
+        let first = self.start.max(self.end - self.max_size + 1);
+        let append_end = self.end + added;
+
+        let (k, v, start, end) = match (&self.keys, &self.values) {
+            (Some(k), Some(v)) if self.use_slab && append_end <= k.dim(2) => {
+                let mut k = k.clone();
+                let mut v = v.clone();
+                k.try_index_mut((.., .., self.end..append_end, ..), &keys)?;
+                v.try_index_mut((.., .., self.end..append_end, ..), &values)?;
+                (k, v, first, append_end)
+            }
+            (old_k, old_v) => {
+                let rebuild = |old: Option<&Array>, new: &Array| {
+                    let mut parts = Vec::with_capacity(3);
+                    parts.extend(
+                        old.filter(|_| first < self.end)
+                            .map(|a| a.index((.., .., first..self.end, ..))),
+                    );
+                    parts.push(new.clone());
+                    if self.use_slab {
+                        parts.push(ops::zeros_dtype(
+                            &[new.dim(0), new.dim(1), SPARE_ROWS, new.dim(3)],
+                            new.dtype(),
+                        )?);
+                    }
+                    if parts.len() == 1 {
+                        return Ok(parts.remove(0));
+                    }
+                    ops::concatenate_axis(&parts.iter().collect::<Vec<_>>(), 2)
+                };
                 (
-                    ops::concatenate_axis(&[&pk, &keys], 2)?,
-                    ops::concatenate_axis(&[&pv, &values], 2)?,
+                    rebuild(old_k.as_ref(), &keys)?,
+                    rebuild(old_v.as_ref(), &values)?,
+                    0,
+                    append_end - first,
                 )
             }
-            _ => (keys, values),
         };
         self.offset += added;
-        self.keys = Some(k.clone());
-        self.values = Some(v.clone());
-        Ok((k, v))
+        self.start = start;
+        self.end = end;
+        let views = if start == 0 && end == k.dim(2) {
+            (k.clone(), v.clone())
+        } else {
+            (
+                k.index((.., .., start..end, ..)),
+                v.index((.., .., start..end, ..)),
+            )
+        };
+        self.keys = Some(k);
+        self.values = Some(v);
+        Ok(views)
     }
 }
 
@@ -1744,33 +1986,34 @@ pub enum InklingLayerCache {
 impl InklingRotatingCache {
     fn trim_by(&mut self, count: usize) {
         let count = i32::try_from(count).unwrap_or(i32::MAX);
-        if let (Some(k), Some(v)) = (&self.keys, &self.values) {
-            let keep = (k.dim(2) - count).max(0);
-            self.keys = Some(k.index((.., .., 0..keep, ..)));
-            self.values = Some(v.index((.., .., 0..keep, ..)));
-        }
+        self.end = (self.end - count).max(self.start);
         self.offset = (self.offset - count).max(0);
     }
 
     fn try_deep_clone(&self) -> Result<Self, Exception> {
+        let copy = |array: &Array| {
+            crate::cache::try_eval_deep_clone(&array.index((.., .., self.start..self.end, ..)))
+        };
         Ok(Self {
-            keys: self
-                .keys
-                .as_ref()
-                .map(crate::cache::try_eval_deep_clone)
-                .transpose()?,
-            values: self
-                .values
-                .as_ref()
-                .map(crate::cache::try_eval_deep_clone)
-                .transpose()?,
+            keys: self.keys.as_ref().map(copy).transpose()?,
+            values: self.values.as_ref().map(copy).transpose()?,
+            start: 0,
+            end: self.end - self.start,
             offset: self.offset,
             max_size: self.max_size,
+            use_slab: self.use_slab,
         })
     }
 }
 
 impl InklingConvState {
+    fn store(&mut self, slot: usize, window: Array, tail: Array) {
+        self.windows[slot] = Some(tail);
+        if let Some(windows) = &mut self.verify_windows {
+            windows[slot] = Some(window);
+        }
+    }
+
     fn eval_targets(&self) -> Vec<&Array> {
         self.windows.iter().flatten().collect()
     }
@@ -1791,11 +2034,38 @@ impl InklingConvState {
                 .map(crate::cache::try_eval_deep_clone)
                 .transpose()?;
         }
-        Ok(Self { windows })
+        Ok(Self { windows, verify_windows: None })
     }
 }
 
 impl InklingLayerCache {
+    pub(crate) fn begin_verify(&mut self) {
+        let conv = match self {
+            Self::Sliding { conv, .. } | Self::Full { conv, .. } => conv,
+        };
+        conv.verify_windows = Some([const { None }; 4]);
+    }
+
+    /// The rotating cache evicts old rows before appending, regardless of
+    /// verification width. Only the rejected suffix needs to be removed.
+    pub(crate) fn commit_verified(&mut self, rejected: usize) {
+        let conv = match self {
+            Self::Sliding { conv, .. } | Self::Full { conv, .. } => conv,
+        };
+        if let Some(windows) = conv.verify_windows.take() {
+            if rejected == 0 {
+                return;
+            }
+            for (state, window) in conv.windows.iter_mut().zip(windows) {
+                if let (Some(tail), Some(window)) = (state.as_ref(), window) {
+                    let end = window.dim(1) - rejected as i32;
+                    *state = Some(window.index((.., end - tail.dim(1)..end, ..)));
+                }
+            }
+            self.trim_by(rejected);
+        }
+    }
+
     /// References to every array this slot retains (KV buffers + the four
     /// convolution windows).
     pub(crate) fn eval_targets(&self) -> Vec<&Array> {
@@ -1843,8 +2113,8 @@ impl InklingLayerCache {
     }
 
     /// Roll the KV buffers back by `count` tokens. The conv windows keep the
-    /// last `K-1` raw rows and cannot be offset-trimmed; rollback is only
-    /// exercised by speculative decode, which inkling2 does not serve.
+    /// last `K-1` raw rows. Speculative verification restores them from
+    /// the recorded windows before trimming the KV suffix.
     pub(crate) fn trim_by(&mut self, count: usize) {
         match self {
             Self::Sliding { kv, .. } => kv.trim_by(count),
@@ -1902,6 +2172,9 @@ struct Inkling2Inner {
 #[derive(Debug, Clone, ModuleParameters)]
 pub struct Inkling2CausalLM {
     pub args: Inkling2Args,
+    /// Active tap capture for [`Self::forward_with_taps`]: (wanted visit
+    /// indices, collected `(visit_idx, hidden)` pairs). Not a parameter.
+    tap_capture: Option<(Vec<usize>, Vec<(usize, Array)>, bool)>,
     /// `true` = local (sliding) layer at this execution position. Rebuilt
     /// from `local_layer_ids`; indexes `local_layers`/`global_layers`
     /// sequentially.
@@ -2024,6 +2297,7 @@ impl Inkling2CausalLM {
                 .ok()
         });
         Ok(Self {
+            tap_capture: None,
             schedule,
             model: Inkling2Inner {
                 embed_tokens: QEmbedding::new(embed.group_size(), embed.bits())?,
@@ -2048,15 +2322,27 @@ impl Inkling2CausalLM {
     }
 
     pub fn make_cache(&self) -> Vec<Option<InklingLayerCache>> {
+        let use_slab = std::env::var_os("HIGGS_INKLING_KV_SLAB").map_or_else(
+            || {
+                inkling_mini_prefill_default(&self.args.text_config)
+                    && std::env::var_os("HIGGS_INKLING_FUSED_DECODE").is_none_or(|value| value == "1")
+                    && matches!(
+                        mlx_rs::Device::try_default().and_then(|device| device.get_type()),
+                        Ok(mlx_rs::DeviceType::Gpu)
+                    )
+            },
+            |value| value == "1",
+        );
         self.visits
             .iter()
             .map(|&layer| {
                 let is_local = self.schedule[usize::try_from(layer).unwrap_or(0)];
                 Some(if is_local {
                     InklingLayerCache::Sliding {
-                        kv: InklingRotatingCache::new(
-                            self.args.text_config.sliding_window_size,
-                        ),
+                        kv: InklingRotatingCache {
+                            use_slab,
+                            ..InklingRotatingCache::new(self.args.text_config.sliding_window_size)
+                        },
                         conv: InklingConvState::default(),
                     }
                 } else {
@@ -2196,14 +2482,30 @@ impl Inkling2CausalLM {
     /// Final norm → block-residual mix → LM head → logit softcap → unpadded
     /// vocab slice. Applied to the caller-chosen positions of one forward.
     fn head(&mut self, h: &Array, blocks: Option<&Array>) -> Result<Array, Exception> {
+        Ok(self.head_pooled(h, blocks)?.1)
+    }
+
+    fn head_pooled(
+        &mut self,
+        h: &Array,
+        blocks: Option<&Array>,
+    ) -> Result<(Array, Array), Exception> {
+        let pooled = self.pool_hidden(h, blocks)?;
+        let logits = self.pooled_logits(&pooled)?;
+        Ok((pooled, logits))
+    }
+
+    fn pool_hidden(&self, h: &Array, blocks: Option<&Array>) -> Result<Array, Exception> {
         let normed = rms_norm_no_weight(h, self.args.text_config.rms_norm_eps)?;
-        let pooled = self.model.final_input.single(blocks, &normed)?;
-        let normed_out = self.model.norm.forward(&pooled)?;
+        self.model.final_input.single(blocks, &normed)
+    }
+
+    fn pooled_logits(&mut self, pooled: &Array) -> Result<Array, Exception> {
+        let normed_out = self.model.norm.forward(pooled)?;
         let logits = self.lm_head.forward(&normed_out)?;
         let cap = Array::from_f32(self.args.text_config.final_logit_softcapping);
         let logits = ops::tanh(&logits.as_dtype(Dtype::Float32)?.divide(&cap)?)?.multiply(&cap)?;
-        let unpadded = self.args.text_config.unpadded_vocab_size;
-        Ok(logits.index((0.., 0.., 0..unpadded)))
+        Ok(logits.index((.., .., ..self.args.text_config.unpadded_vocab_size)))
     }
 
     /// Hidden states for every input position. `mask` is accepted for
@@ -2258,6 +2560,70 @@ impl Inkling2CausalLM {
         self.head(&h, blocks.as_ref())
     }
 
+    /// Taps for the DSpark drafter: hidden states after specific visits
+    /// (`tap_layers` indexes the 48-visit schedule; `num_visits` = the final
+    /// pooled hidden that feeds the LM head, i.e. vLLM's fourth tap).
+    /// Returns `(last-position logits, taps in tap_layers order)`.
+    pub fn forward_with_taps(
+        &mut self,
+        inputs: &Array,
+        _mask: Option<&Array>,
+        cache: &mut Vec<Option<InklingLayerCache>>,
+        tap_layers: &[usize],
+    ) -> Result<(Array, Vec<Array>), Exception> {
+        let (logits, taps) = self.capture_tap_rows(inputs, cache, tap_layers, false, false)?;
+        Ok((logits, taps.into_iter().map(|h| h.index((.., -1.., ..))).collect()))
+    }
+
+    /// Return every tap row, with either final-row or full verification logits.
+    pub fn forward_draft_taps(
+        &mut self,
+        inputs: &Array,
+        cache: &mut Vec<Option<InklingLayerCache>>,
+        tap_layers: &[usize],
+        all_logits: bool,
+    ) -> Result<(Array, Vec<Array>), Exception> {
+        self.capture_tap_rows(inputs, cache, tap_layers, all_logits, true)
+    }
+
+    fn capture_tap_rows(
+        &mut self,
+        inputs: &Array,
+        cache: &mut Vec<Option<InklingLayerCache>>,
+        tap_layers: &[usize],
+        all_logits: bool,
+        dspark: bool,
+    ) -> Result<(Array, Vec<Array>), Exception> {
+        if cache.is_empty() {
+            *cache = self.make_cache();
+        }
+        self.tap_capture = Some((tap_layers.to_vec(), Vec::new(), dspark));
+        let walked = self.forward_inner(inputs, cache.as_mut_slice());
+        let (_, collected, _) = self.tap_capture.take().unwrap_or_default();
+        let (h, blocks) = walked?;
+        let pooled = self.pool_hidden(&h, blocks.as_ref())?;
+        let n_visits = self.visits.len();
+        let mut taps = Vec::with_capacity(tap_layers.len());
+        for &want in tap_layers {
+            if want == n_visits {
+                let tap = if dspark {
+                    self.model.norm.forward(&pooled)?.as_dtype(h.dtype())?
+                } else {
+                    pooled.clone()
+                };
+                taps.push(tap);
+            } else if let Some((_, h)) = collected.iter().find(|(v, _)| *v == want) {
+                taps.push(h.clone());
+            } else {
+                return Err(Exception::custom(format!(
+                    "inkling2 tap {want} outside the visit schedule (0..={n_visits})"
+                )));
+            }
+        }
+        let pooled = if all_logits { pooled } else { pooled.index((.., -1.., ..)) };
+        Ok((self.pooled_logits(&pooled)?, taps))
+    }
+
     /// Execute one layer visit: `layer` is the model layer index, `visit_idx`
     /// the cache slot (execution position). `messages`: cross-pass messages
     /// for loop-core visits, else `None`.
@@ -2290,6 +2656,11 @@ impl Inkling2CausalLM {
         if std::env::var_os("HIGGS_INKLING_TRACE").is_some() {
             eprintln!("visit {visit_idx} layer {layer} local={is_local}");
         }
+        if let Some((wanted, collected, true)) = &mut self.tap_capture {
+            if wanted.contains(&visit_idx) {
+                collected.push((visit_idx, x.clone()));
+            }
+        }
         let out = if is_local {
             let l = &mut self.model.local_layers[pos];
             Self::forward_local(l, &self.args.text_config, x, block_states, slot, layer, messages)
@@ -2310,6 +2681,42 @@ impl Inkling2CausalLM {
                         .unwrap_or(f32::NAN);
                     eprintln!("hstats visit {visit_idx} maxabs {mabs:10.5} mean {mean:12.7}");
                 }
+            }
+        }
+        if let Some((wanted, collected, false)) = &mut self.tap_capture {
+            if wanted.contains(&visit_idx) {
+                if let Ok((h, _)) = &out {
+                    collected.push((visit_idx, h.clone()));
+                }
+            }
+        }
+        // Overlap host graph construction with earlier visits on the same MLX stream.
+        static SUBMIT_EVERY: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let override_interval = SUBMIT_EVERY.get_or_init(|| {
+            std::env::var("HIGGS_INKLING_SUBMIT_EVERY")
+                .ok()
+                .and_then(|value| value.parse().ok())
+        });
+        let finished = visit_idx + 1;
+        if let Ok((hidden, _)) = &out
+            && finished < self.visits.len()
+            && crate::mlx_exec::held()
+        {
+            let interval = override_interval.unwrap_or_else(|| {
+                if hidden.dim(1) == 1 && inkling_mini_prefill_default(&self.args.text_config) {
+                    4
+                } else {
+                    0
+                }
+            });
+            if interval > 0
+                && finished % interval == 0
+                && matches!(
+                    mlx_rs::Device::try_default().and_then(|device| device.get_type()),
+                    Ok(mlx_rs::DeviceType::Gpu)
+                )
+            {
+                crate::mlx_exec::async_eval([hidden])?;
             }
         }
         out
@@ -2335,7 +2742,8 @@ impl Inkling2CausalLM {
             common
                 .post_attention_convolution
                 .forward(&attn_out, conv.windows[2].as_ref())?;
-        conv.windows[2] = Some(common.post_attention_convolution.keep_state(&hw)?);
+        let tail = common.post_attention_convolution.keep_state(&hw)?;
+        conv.store(2, hw, tail);
         let h32 = h.as_dtype(Dtype::Float32)?;
         let (residual, block_states) = if is_boundary {
             let block = normed_residual.expand_dims(0)?;
@@ -2361,7 +2769,8 @@ impl Inkling2CausalLM {
             common
                 .post_mlp_convolution
                 .forward(&mlp_out, conv.windows[3].as_ref())?;
-        conv.windows[3] = Some(common.post_mlp_convolution.keep_state(&mw)?);
+        let tail = common.post_mlp_convolution.keep_state(&mw)?;
+        conv.store(3, mw, tail);
         let out = residual.add(&m.as_dtype(Dtype::Float32)?)?;
         Ok((out.as_dtype(dtype)?, block_states))
     }
@@ -2406,12 +2815,14 @@ impl Inkling2CausalLM {
             .self_attn
             .k_sconv
             .forward(&k_proj, conv.windows[0].as_ref())?;
-        conv.windows[0] = Some(layer.self_attn.k_sconv.keep_state(&kw)?);
+        let tail = layer.self_attn.k_sconv.keep_state(&kw)?;
+        conv.store(0, kw, tail);
         let (v, vw) = layer
             .self_attn
             .v_sconv
             .forward(&v_proj, conv.windows[1].as_ref())?;
-        conv.windows[1] = Some(layer.self_attn.v_sconv.keep_state(&vw)?);
+        let tail = layer.self_attn.v_sconv.keep_state(&vw)?;
+        conv.store(1, vw, tail);
         let q = layer.self_attn.inner.q_proj.forward(&q_normed)?;
         let r = layer.self_attn.inner.r_proj.forward(&q_normed)?;
         let attn = layer.self_attn.inner.attend(
@@ -2500,13 +2911,15 @@ impl Inkling2CausalLM {
             &k_normed.as_dtype(Dtype::Float32)?,
             conv.windows[0].as_ref(),
         )?;
-        conv.windows[0] = Some(layer.self_attn.k_sconv.keep_state(&kw)?);
+        let tail = layer.self_attn.k_sconv.keep_state(&kw)?;
+        conv.store(0, kw, tail);
         let (v, vw) = layer.self_attn.v_sconv.forward(
             &v_proj,
             &v_normed.as_dtype(Dtype::Float32)?,
             conv.windows[1].as_ref(),
         )?;
-        conv.windows[1] = Some(layer.self_attn.v_sconv.keep_state(&vw)?);
+        let tail = layer.self_attn.v_sconv.keep_state(&vw)?;
+        conv.store(1, vw, tail);
         let q = layer.self_attn.inner.q_proj.forward(&q_normed)?;
         let r = layer.self_attn.inner.r_proj.forward(&q_normed)?;
 
@@ -3222,14 +3635,14 @@ mod tests {
 
     #[test]
     fn forward_shape_and_dtype() {
-        let mut model = tiny_model(tiny_text_args());
-        let mut cache = model.make_cache();
+        let mut model = crate::AnyModel::Inkling2(tiny_model(tiny_text_args()));
+        let mut cache = model.make_cache().unwrap();
         let inputs = Array::from_slice::<u32>(&[0, 1], &[1, 2]);
         let out = model.forward(&inputs, None, &mut cache).unwrap();
         // `forward` is the generation step: logits for the last position.
         assert_eq!(out.shape(), &[1, 1, 120]);
         assert_eq!(out.dtype(), Dtype::Float32);
-        let mut cache = model.make_cache();
+        let mut cache = model.make_cache().unwrap();
         let all = model.forward_all_logits(&inputs, None, &mut cache).unwrap();
         assert_eq!(all.shape(), &[1, 2, 120]);
         assert!(max_abs_diff(&all.index((.., -1..)), &out) < 1e-5);
@@ -3298,6 +3711,72 @@ mod tests {
             out = ops::concatenate_axis(&[&out, &step], 1).unwrap();
         }
         let _ = out;
+    }
+
+    #[test]
+    fn sliding_kv_slab_matches_copies_across_compaction_and_rollback() -> Result<(), Exception> {
+        let make = |use_slab| InklingRotatingCache {
+            max_size: 17,
+            use_slab,
+            ..InklingRotatingCache::default()
+        };
+        let reference = &mut make(false);
+        let mut slab = make(true);
+        for round in 0..100 {
+            let width = if round % 7 == 0 { 31 } else { 4 };
+            let base = round * 1000;
+            let keys = ops::arange::<_, i32>(base, base + width * 6, 1)?
+                .as_dtype(Dtype::Float32)?
+                .reshape(&[1, 2, width, 3])?;
+            let values = keys.as_dtype(Dtype::Bfloat16)?;
+            let (rk, rv) = reference.update_and_fetch(keys.clone(), values.clone())?;
+            let (sk, sv) = slab.update_and_fetch(keys, values)?;
+            assert_eq!(sk.shape(), rk.shape());
+            assert_eq!(sv.shape(), rv.shape());
+            assert_eq!(max_abs_diff(&sk, &rk), 0.0);
+            assert_eq!(max_abs_diff(&sv, &rv), 0.0);
+            assert_eq!(slab.offset, reference.offset);
+            if round % 3 == 0 {
+                reference.trim_by(3);
+                slab.trim_by(3);
+            }
+            if round == 50 {
+                slab = slab.try_deep_clone()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn speculative_verify_trims_kv_and_convolutions() {
+        let mut model = tiny_model(looped_text_args());
+        let input = tokens(21, 120);
+        for committed in 1..=4 {
+            let mut verified = model.make_cache();
+            let mut reference = model.make_cache();
+            let prompt = input.index((.., ..16));
+            model.forward(&prompt, None, &mut verified).unwrap().eval().unwrap();
+            model.forward(&prompt, None, &mut reference).unwrap().eval().unwrap();
+            for slot in verified.iter_mut().flatten() {
+                slot.begin_verify();
+            }
+            let (_, taps) = model.forward_draft_taps(
+                &input.index((.., 16..20)), &mut verified, &[0, 14], true,
+            ).unwrap();
+            assert_eq!(taps.len(), 2);
+            assert!(taps.iter().all(|tap| tap.dim(1) == 4));
+            for slot in verified.iter_mut().flatten() {
+                slot.commit_verified((4 - committed) as usize);
+                assert_eq!(slot.offset(), 16 + committed);
+            }
+            model.forward(&input.index((.., 16..16 + committed)), None, &mut reference)
+                .unwrap().eval().unwrap();
+            let next = input.index((.., 20..));
+            let actual = model.forward(&next, None, &mut verified).unwrap();
+            let expected = model.forward(&next, None, &mut reference).unwrap();
+            let diff = max_abs_diff(&actual, &expected);
+            assert!(diff < 4e-3, "commit {committed} rows: {diff}");
+        }
     }
 
     #[test]
@@ -3522,7 +4001,7 @@ mod isolate {
                 .into_iter()
                 .collect();
         let x0 = moe.get("x0").unwrap();
-        let (inds, weights) = layer.common.mlp.route(x0).unwrap();
+        let (inds, weights) = layer.common.mlp.route(x0, false).unwrap();
         let idx = inds.index((0, 0, ..));
         let w = weights.index((0, 0, ..));
         let idx_vec: Vec<i32> = idx.as_dtype(Dtype::Int32).unwrap().flatten(None, None).unwrap().try_as_slice::<i32>().unwrap().to_vec();
@@ -3792,6 +4271,20 @@ fn expand_inkling_markers(tokens: &mut Vec<u32>, marker_id: u32, per_image: &[us
 impl Inkling2CausalLM {
     pub fn has_vision_tower(&self) -> bool {
         self.model.vision_tower.is_some()
+    }
+
+    /// Raw full-vocab LM-head logits (no softcap, no unpadded slice) — the
+    /// DSpark drafter's base/bias projection.
+    pub fn lm_head_raw(&mut self, hidden: &Array) -> Result<Array, Exception> {
+        self.lm_head.forward(hidden)
+    }
+
+    /// The target's embedded + normed anchor `[1, 1, hidden]` for the
+    /// DSpark block embedding.
+    pub fn embed_anchor(&mut self, token: u32) -> Result<Array, Exception> {
+        let ids = Array::from_slice::<u32>(&[token], &[1, 1]);
+        let emb = self.model.embed_tokens.forward(&ids)?;
+        Ok(self.model.embed_norm.forward(&emb)?)
     }
 
     /// Generation-step logits over pre-merged input embeddings

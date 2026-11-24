@@ -111,6 +111,7 @@ pub mod verify_rope_probe {
     }
 }
 pub mod inkling2;
+pub mod inkling2_dspark;
 pub mod lfm2_moe;
 pub mod lfm3;
 pub mod mlx_exec;
@@ -904,6 +905,7 @@ impl AnyModel {
             (Self::Qwen3Next(m), AnyCache::Hybrid(c)) => m.forward(inputs, mask, c),
             (Self::Lfm2Moe(m), AnyCache::Hybrid(c)) => m.forward(inputs, mask, c),
             (Self::Lfm3(m), AnyCache::Hybrid(c)) => m.forward(inputs, mask, c),
+            (Self::Inkling2(m), AnyCache::Inkling(c)) => m.forward(inputs, mask, c),
             // BonsaiQ1 builds its causal mask internally; any externally-provided
             // mask is ignored (causal-only semantics).
             (Self::BonsaiQ1(m), AnyCache::KV(c)) => {
@@ -1695,8 +1697,11 @@ impl AnyModel {
             (Self::Qwen3Next(m), AnyCache::Hybrid(c)) => {
                 m.forward_with_taps(inputs, mask, c, tap_layers)
             }
+            (Self::Inkling2(m), AnyCache::Inkling(c)) => {
+                m.forward_with_taps(inputs, mask, c, tap_layers)
+            }
             _ => Err(Exception::custom(
-                "forward_with_taps requires Qwen3Next + Hybrid cache",
+                "forward_with_taps requires Qwen3Next + Hybrid or Inkling2 + Inkling cache",
             )),
         }
     }

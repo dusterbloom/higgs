@@ -478,6 +478,10 @@ pub struct ModelConfig {
     /// Optional external name exposed to API clients.
     #[serde(default)]
     pub name: Option<String>,
+    /// Load this model when the server starts. False keeps the entry available
+    /// for the runtime model loader without reserving memory at startup.
+    #[serde(default = "default_load_on_startup")]
+    pub load_on_startup: bool,
     /// Per-model request defaults for omitted chat-completion fields.
     ///
     /// Explicit request values still win. This is the config-level home for
@@ -1001,12 +1005,17 @@ impl ModelConfig {
     }
 }
 
+const fn default_load_on_startup() -> bool {
+    true
+}
+
 impl Default for ModelConfig {
     fn default() -> Self {
         Self {
             max_context_tokens: default_max_context_tokens(),
             path: String::new(),
             name: None,
+            load_on_startup: true,
             generation_defaults: GenerationDefaults::default(),
             mlx_profile: None,
             batch: false,
@@ -1266,6 +1275,7 @@ pub fn build_simple_config(args: &ServeArgs) -> Result<HiggsConfig, String> {
             max_context_tokens: default_max_context_tokens(),
             path: p.clone(),
             name: None,
+            load_on_startup: true,
             generation_defaults: GenerationDefaults::default(),
             mlx_profile: None,
             batch: args.batch,
@@ -1410,6 +1420,7 @@ fn extract_config(
                     max_context_tokens: default_max_context_tokens(),
                     path: p.clone(),
                     name: None,
+                    load_on_startup: true,
                     generation_defaults: GenerationDefaults::default(),
                     mlx_profile: None,
                     batch: serve_args.batch,
@@ -1644,6 +1655,7 @@ fn ensure_auto_router_model(config: &mut HiggsConfig) {
         max_context_tokens: default_max_context_tokens(),
         path,
         name: Some(name.clone()),
+        load_on_startup: true,
         generation_defaults: GenerationDefaults::default(),
         mlx_profile: None,
         batch: false,
@@ -2019,6 +2031,20 @@ mod tests {
         )
         .unwrap();
         assert!(!model_config.models.first().unwrap().disable_vision);
+    }
+
+    #[test]
+    fn deferred_model_is_explicit_in_config() {
+        let config = extract_config(
+            Figment::new().merge(Toml::string(
+                "[[models]]\npath = \"org/boot\"\n[[models]]\npath = \"org/inkling\"\nload_on_startup = false\n",
+            )),
+            "test",
+            None,
+        )
+        .unwrap();
+        assert!(config.models[0].load_on_startup);
+        assert!(!config.models[1].load_on_startup);
     }
 
     #[test]

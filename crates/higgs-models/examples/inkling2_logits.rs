@@ -64,9 +64,11 @@ fn main() {
         model
             .forward_all_logits(&chunk, None, &mut cache)
             .unwrap();
-        model
-            .forward_all_logits(&tokens.index((.., first..head)), None, &mut cache)
-            .unwrap();
+        if first < head {
+            model
+                .forward_all_logits(&tokens.index((.., first..head)), None, &mut cache)
+                .unwrap();
+        }
         let mut rows = Vec::new();
         for i in head..len {
             rows.push(

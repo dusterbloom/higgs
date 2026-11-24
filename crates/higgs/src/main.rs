@@ -700,6 +700,9 @@ async fn load_engines(
     let mut claimed_model_paths = std::collections::HashSet::new();
 
     for model_cfg in &config.models {
+        if !model_cfg.load_on_startup {
+            continue;
+        }
         let model_path = &model_cfg.path;
         tracing::info!(model = %model_path, "Resolving model path");
         let resolved = match model_resolver::resolve(model_path) {
