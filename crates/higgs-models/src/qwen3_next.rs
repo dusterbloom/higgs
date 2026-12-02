@@ -2855,6 +2855,60 @@ fn validate_gdn_kernel_state(
     Ok(())
 }
 
+/// Eight independent value rows share each query, key and gate load. The
+/// per-row accumulation and SIMD reduction order matches the plain kernel.
+fn clover_gdn_prefill_rows8(
+    inputs: [&Array; 8],
+    seq_len: i32,
+) -> Result<(Array, Array), Exception> {
+    use crate::metal_kernel::{FastKernel, TemplateArg};
+
+    static KERNEL: OnceLock<FastKernel> = OnceLock::new();
+    let kernel = KERNEL.get_or_init(|| {
+        tracing::debug!("using eight value rows per SIMD group for Clover GDN prefill");
+        FastKernel::new(
+            c"gated_delta_prefill_rows8",
+            &[
+                c"q",
+                c"k",
+                c"v",
+                c"a_log",
+                c"a",
+                c"dt_bias",
+                c"b",
+                c"state_in",
+                c"T",
+            ],
+            &[c"y", c"state_out"],
+            &gdn_metal_source("", include_str!("gdn_prefill_rows8.metal")),
+            c"",
+        )
+    });
+    let [q, k, v, a_log, a, dt_bias, b, state_in] = inputs;
+    let length = Array::from_slice(&[seq_len], &[]);
+    let outputs = kernel.apply(
+        &[q, k, v, a_log, a, dt_bias, b, state_in, &length],
+        &[
+            TemplateArg::Int(c"Dk", 128),
+            TemplateArg::Int(c"Dv", 128),
+            TemplateArg::Int(c"Hk", 16),
+            TemplateArg::Int(c"Hv", 32),
+            TemplateArg::Dtype(c"InT", Dtype::Bfloat16),
+            TemplateArg::Dtype(c"StateT", Dtype::Float32),
+        ],
+        [32, 16, 32],
+        [32, 4, 1],
+        &[
+            (v.shape(), Dtype::Bfloat16),
+            (state_in.shape(), Dtype::Float32),
+        ],
+    )?;
+    let [y, state] = outputs.try_into().map_err(|_| {
+        Exception::custom("Clover GDN prefill kernel must return output and recurrent state")
+    })?;
+    Ok((y, state))
+}
+
 /// Fused `GatedDeltaNet` kernel: computes g, beta, AND the full recurrence in one dispatch.
 #[allow(unsafe_code, clippy::too_many_arguments)]
 fn gated_delta_kernel_ffi(
@@ -2884,6 +2938,15 @@ fn gated_delta_kernel_ffi(
         num_v_heads,
         head_v_dim,
     )?;
+    static TILED_PREFILL: OnceLock<bool> = OnceLock::new();
+    if seq_len >= 128
+        && [batch, num_k_heads, head_k_dim, num_v_heads, head_v_dim] == [1, 16, 128, 32, 128]
+        && q.dtype() == Dtype::Bfloat16
+        && state_in.dtype() == Dtype::Float32
+        && *TILED_PREFILL.get_or_init(|| truthy_env_var("HIGGS_CLOVER_GDN_PREFILL_ROWS8"))
+    {
+        return clover_gdn_prefill_rows8([q, k, v, a_log, a, dt_bias, b, state_in], seq_len);
+    }
     ensure_ffi_error_handler();
 
     let stream = Stream::task_local_or_default();
@@ -4267,12 +4330,98 @@ const MOE_MMA_MIN_TOKENS: i32 = 18;
 /// `get_qmv_batch_limit` (max 32), so a tile never falls back to `gather_qmv`.
 const MOE_GATHER_TILE: i32 = 32;
 
+enum MoeGatherDispatch {
+    Mlx { sorted: bool },
+    CloverShortTail,
+}
+
+fn clover_short_tail_supported(
+    weights: &SwitchMlpWeights,
+    x: &Array,
+    ids: &Array,
+    fused: bool,
+) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        crate::utils::is_base_m4(crate::utils::apple_cpu_brand())
+            && std::env::var("HIGGS_CLOVER_SHORT_TAIL").as_deref() != Ok("0")
+    }) || x.dtype() != Dtype::Bfloat16
+        || x.shape() != [ids.dim(0), 1, 2048]
+        || !matches!(ids.dtype(), Dtype::Uint32 | Dtype::Int32)
+        || !matches!(
+            mlx_rs::Device::try_default().and_then(|device| device.get_type()),
+            Ok(mlx_rs::DeviceType::Gpu)
+        )
+    {
+        return false;
+    }
+    let valid = |w: &Array, s: &Array, b: &Array, n, k| {
+        w.shape() == [256, n, k / 8]
+            && w.dtype() == Dtype::Uint32
+            && s.shape() == [256, n, k / 64]
+            && b.shape() == s.shape()
+            && s.dtype() == Dtype::Bfloat16
+            && b.dtype() == Dtype::Bfloat16
+    };
+    let (gate, up, down) = (&weights.gate_proj, &weights.up_proj, &weights.down_proj);
+    if ![gate, up, down].iter().all(|proj| proj.fast_rows_affine4())
+        || !valid(&down.weight, &down.scales, &down.biases, 2048, 512)
+    {
+        return false;
+    }
+    if fused {
+        return weights
+            .fused_gate_up
+            .as_ref()
+            .is_some_and(|(w, s, b, width)| *width == 512 && valid(w, s, b, 1024, 2048));
+    }
+    [gate, up]
+        .iter()
+        .all(|p| valid(&p.weight, &p.scales, &p.biases, 512, 2048))
+}
+
+fn clover_short_tail_qmm(
+    x: &Array,
+    w: &Array,
+    scales: &Array,
+    biases: &Array,
+    ids: &Array,
+) -> Result<Array, Exception> {
+    use crate::metal_kernel::{FastKernel, TemplateArg};
+
+    static KERNEL: OnceLock<FastKernel> = OnceLock::new();
+    let kernel = KERNEL.get_or_init(|| {
+        tracing::debug!("using unpadded Clover short-tail MMA");
+        FastKernel::new(
+            c"clover_short_tail_qmm",
+            &[c"x", c"w", c"scales", c"biases", c"ids"],
+            &[c"y"],
+            &CString::new(include_str!("clover_short_tail.metal")).unwrap_or_default(),
+            c"",
+        )
+    });
+    let rows = ids.dim(0);
+    let k = x.dim(-1);
+    let n = w.dim(1);
+    let outputs = kernel.apply(
+        &[x, w, scales, biases, ids],
+        &[TemplateArg::Int(c"K", k), TemplateArg::Int(c"N", n)],
+        [n / 8 * 32, rows, 1],
+        [128, 1, 1],
+        &[(&[rows, 1, n], Dtype::Bfloat16)],
+    )?;
+    let [output] = outputs
+        .try_into()
+        .map_err(|_| Exception::custom("expected one Clover short-tail projection"))?;
+    Ok(output)
+}
+
 /// Input of the three switch-MLP gathers `gather_qmm(x, w, experts, sorted)`
 /// over the globally expert-sorted routed rows.
 struct MoeGatherLayout {
     x: Array,
     experts: Array,
-    sorted: bool,
+    dispatch: MoeGatherDispatch,
 }
 
 impl MoeGatherLayout {
@@ -4281,11 +4430,29 @@ impl MoeGatherLayout {
     fn new(
         x_sorted: &Array,
         idx_sorted: &Array,
-        num_experts: i32,
+        weights: &SwitchMlpWeights,
         tokens: i32,
+        fused: bool,
     ) -> Result<Self, Exception> {
         let rows = idx_sorted.dim(0);
         let d = x_sorted.dim(-1);
+        let num_experts = *weights
+            .down_proj
+            .weight
+            .shape()
+            .first()
+            .ok_or_else(|| Exception::custom("expert weight has no expert dimension"))?;
+        if (MOE_MMA_MIN_TOKENS..128).contains(&tokens)
+            && rows == tokens * 8
+            && moe_gather_kernel() == MoeGatherKernel::Auto
+            && clover_short_tail_supported(weights, x_sorted, idx_sorted, fused)
+        {
+            return Ok(Self {
+                x: x_sorted.clone(),
+                experts: idx_sorted.clone(),
+                dispatch: MoeGatherDispatch::CloverShortTail,
+            });
+        }
         let kernel = match moe_gather_kernel() {
             MoeGatherKernel::Auto if tokens >= MOE_MMA_MIN_TOKENS => MoeGatherKernel::Mma,
             MoeGatherKernel::Auto => MoeGatherKernel::Qmv,
@@ -4298,7 +4465,9 @@ impl MoeGatherLayout {
             return Ok(Self {
                 x: x_sorted.clone(),
                 experts: idx_sorted.clone(),
-                sorted: kernel == MoeGatherKernel::Native,
+                dispatch: MoeGatherDispatch::Mlx {
+                    sorted: kernel == MoeGatherKernel::Native,
+                },
             });
         }
         if kernel == MoeGatherKernel::Mma && rows * 4 < num_experts {
@@ -4308,7 +4477,7 @@ impl MoeGatherLayout {
             return Ok(Self {
                 x: ops::concatenate_axis(&[x_sorted, &padding], 1)?,
                 experts: idx_sorted.clone(),
-                sorted: false,
+                dispatch: MoeGatherDispatch::Mlx { sorted: false },
             });
         }
         let padding = (num_experts * 4).max(16) - rows;
@@ -4316,7 +4485,7 @@ impl MoeGatherLayout {
             return Ok(Self {
                 x: x_sorted.clone(),
                 experts: idx_sorted.clone(),
-                sorted: true,
+                dispatch: MoeGatherDispatch::Mlx { sorted: true },
             });
         }
         let last_expert = u32::try_from(num_experts - 1)
@@ -4334,14 +4503,78 @@ impl MoeGatherLayout {
                 &[idx_sorted, &Array::full::<u32>(&[padding], &fill)?],
                 0,
             )?,
-            sorted: true,
+            dispatch: MoeGatherDispatch::Mlx { sorted: true },
         })
+    }
+
+    fn project(
+        &self,
+        x: &Array,
+        w: &Array,
+        scales: &Array,
+        biases: &Array,
+        group: i32,
+        bits: i32,
+    ) -> Result<Array, Exception> {
+        match self.dispatch {
+            MoeGatherDispatch::CloverShortTail => {
+                clover_short_tail_qmm(x, w, scales, biases, &self.experts)
+            }
+            MoeGatherDispatch::Mlx { sorted } => gather_qmm(
+                x,
+                w,
+                scales,
+                biases,
+                &self.experts,
+                true,
+                group,
+                bits,
+                sorted,
+            ),
+        }
     }
 
     /// Output of the last gather -> routed rows in original order `[rows, N]`.
     fn restore(out: &Array, inv_order: &Array) -> Result<Array, Exception> {
         out.index((.., 0, ..)).take_axis(inv_order, 0)
     }
+}
+
+/// Keep neighboring rows of an expert in the same 16-row MLX MMA tile.
+/// A fixed padding budget keeps routing asynchronous. The inverse mapping
+/// restores every live (token, expert slot) before the weighted reduction.
+fn clover_expert_tile_layout(
+    ids: &Array,
+    order: &Array,
+) -> Result<(Array, Array, Array), Exception> {
+    use crate::metal_kernel::{FastKernel, TemplateArg};
+
+    // Average padding of 7.5 rows per expert for 16-row tiles across 256 experts.
+    const BUDGET: i32 = 1920;
+    static KERNEL: OnceLock<FastKernel> = OnceLock::new();
+    let kernel = KERNEL.get_or_init(|| {
+        tracing::debug!("using aligned expert tiles for Clover prefill");
+        FastKernel::new(
+            c"clover_expert_tile_layout",
+            &[c"ids", c"order"],
+            &[c"source", c"experts", c"inverse"],
+            &CString::new(include_str!("clover_expert_tiles.metal")).unwrap_or_default(),
+            c"",
+        )
+    });
+    let routes = ids.dim(0);
+    let padded = [routes + BUDGET];
+    let outputs = kernel.apply(
+        &[ids, order],
+        &[TemplateArg::Int(c"ROUTES", routes), TemplateArg::Int(c"BUDGET", BUDGET)],
+        [256, 1, 1],
+        [256, 1, 1],
+        &[(&padded, Dtype::Uint32), (&padded, Dtype::Uint32), (&[routes], Dtype::Uint32)],
+    )?;
+    let [source, experts, inverse] = outputs.try_into().map_err(|_| {
+        Exception::custom("Clover expert layout must return source, expert and inverse maps")
+    })?;
+    Ok((source, experts, inverse))
 }
 
 fn tq_profile_enabled() -> bool {
@@ -6538,20 +6771,36 @@ impl SwitchMlpWeights {
         // indices: [B, L, top_k] -> [N] where N = B*L*top_k
         let idx_flat = indices.flatten(None, None)?;
         let order = ops::argsort_axis(&idx_flat, 0)?;
-        let inv_order = ops::argsort_axis(&order, 0)?;
-
-        // Map each sorted position back to its source token: order / top_k
-        let top_k_u32 =
-            u32::try_from(top_k).map_err(|_| Exception::custom("top_k must fit in u32"))?;
-        let top_k_arr = Array::from_slice(&[top_k_u32], &[1]);
-        let token_idx = order.floor_divide(&top_k_arr)?;
-
-        // x_flat: [B*L, 1, D] -> x_sorted: [N, 1, D]
         let x_flat = x.reshape(&[b * l, 1, d])?;
+        static ALIGN_CLOVER: OnceLock<bool> = OnceLock::new();
+        let align = b == 1
+            && (256..=4096).contains(&l)
+            && d == 2048
+            && top_k == 8
+            && x.dtype() == Dtype::Bfloat16
+            && self.escha.is_none()
+            && self.gate_proj.bits == 4
+            && self.gate_proj.group_size == 64
+            && self.gate_proj.weight.dim(0) == 256
+            && matches!(moe_gather_kernel(), MoeGatherKernel::Auto | MoeGatherKernel::Mma)
+            && *ALIGN_CLOVER.get_or_init(|| truthy_env_var("HIGGS_CLOVER_ALIGN_EXPERT_TILES"))
+            && matches!(
+                mlx_rs::Device::try_default().and_then(|device| device.get_type()),
+                Ok(mlx_rs::DeviceType::Gpu)
+            );
+        let (token_idx, idx_sorted, inv_order) = if align {
+            clover_expert_tile_layout(&idx_flat, &order)?
+        } else {
+            let top_k_u32 = u32::try_from(top_k)
+                .map_err(|_| Exception::custom("top_k must fit in u32"))?;
+            let top_k_arr = Array::from_slice(&[top_k_u32], &[1]);
+            (
+                order.floor_divide(&top_k_arr)?,
+                idx_flat.take_axis(&order, 0)?,
+                ops::argsort_axis(&order, 0)?,
+            )
+        };
         let x_sorted = x_flat.take_axis(&token_idx, 0)?;
-
-        // idx_sorted: [N] — monotonically non-decreasing expert indices
-        let idx_sorted = idx_flat.take_axis(&order, 0)?;
         let original_rows = b * l * top_k;
 
         // Native trellis path. It reuses the unpadded sort above. Only the
@@ -6583,24 +6832,15 @@ impl SwitchMlpWeights {
         }
 
         // Append-stable kernel policy: see `MoeGatherKernel`.
-        let num_experts = *self
-            .gate_proj
-            .weight
-            .shape()
-            .first()
-            .ok_or_else(|| Exception::custom("expert weight has no expert dimension"))?;
-        let layout = MoeGatherLayout::new(&x_sorted, &idx_sorted, num_experts, b * l)?;
+        let layout = MoeGatherLayout::new(&x_sorted, &idx_sorted, self, b * l, false)?;
         let gather = |input: &Array, proj: &QLinear| {
-            gather_qmm(
+            layout.project(
                 input,
                 &proj.weight,
                 &proj.scales,
                 &proj.biases,
-                &layout.experts,
-                true,
                 proj.group_size,
                 proj.bits,
-                layout.sorted,
             )
         };
         let gate_out = gather(&layout.x, &self.gate_proj)?;
@@ -6666,25 +6906,16 @@ impl SwitchMlpWeights {
         let idx_sorted = idx_flat.take_axis(&order, 0)?;
 
         // Same append-stable kernel policy as `forward_gather_global_sort`.
-        let num_experts = *self
-            .down_proj
-            .weight
-            .shape()
-            .first()
-            .ok_or_else(|| Exception::custom("expert weight has no expert dimension"))?;
-        let layout = MoeGatherLayout::new(&x_sorted, &idx_sorted, num_experts, b * l)?;
+        let layout = MoeGatherLayout::new(&x_sorted, &idx_sorted, self, b * l, true)?;
 
         // --- Fused gate+up: ONE gather_qmm instead of TWO ---
-        let fused_out = gather_qmm(
+        let fused_out = layout.project(
             &layout.x,
             fw,
             fs,
             fb,
-            &layout.experts,
-            true,
             self.gate_proj.group_size,
             self.gate_proj.bits,
-            layout.sorted,
         )?;
         // Split at intermediate boundary → gate_out, up_out
         let parts = fused_out.split_axis(&[*intermediate], Some(-1))?;
@@ -6697,16 +6928,13 @@ impl SwitchMlpWeights {
         let activated = swiglu(gate_out, up_out)?;
 
         // --- down_proj: unchanged ---
-        let down_out = gather_qmm(
+        let down_out = layout.project(
             &activated,
             &self.down_proj.weight,
             &self.down_proj.scales,
             &self.down_proj.biases,
-            &layout.experts,
-            true,
             self.down_proj.group_size,
             self.down_proj.bits,
-            layout.sorted,
         )?;
         MoeGatherLayout::restore(&down_out, &inv_order)?.reshape(&[b, l, top_k, d])
     }
@@ -19374,6 +19602,122 @@ mod tests {
         .unwrap();
 
         assert_canonical_array_exact("tape replay state", &state_replay, &state_fwd);
+    }
+
+    #[test]
+    fn clover_short_tail_matches_padded_mma_at_projection_shapes() {
+        let key = mlx_rs::random::key(11).unwrap();
+        let random_bf16 = |shape: &[i32]| {
+            mlx_rs::random::uniform::<f32, f32>(-0.25, 0.25, shape, Some(&key))
+                .unwrap()
+                .as_dtype(Dtype::Bfloat16)
+                .unwrap()
+        };
+        // Include fused gate/up. A long run crosses tile boundaries and short
+        // runs start mid-tile. Padding with the largest expert mirrors MLX.
+        for (k, n) in [(2048, 512), (2048, 1024), (512, 2048)] {
+            let (w, scales, biases) = ops::quantize(&random_bf16(&[8, n, k]), 64, 4).unwrap();
+            for tokens in [18, 32, 127] {
+                let rows = tokens * 8;
+                let mut routed: Vec<u32> = (0..rows)
+                    .map(|i| if i % 3 == 0 { (i % 7) as u32 } else { 6 })
+                    .collect();
+                routed.sort_unstable();
+                let ids = Array::from_slice(&routed, &[rows]);
+                routed.resize(1024, 7);
+                let padded_ids = Array::from_slice(&routed, &[1024]);
+                let padded_x = random_bf16(&[1024, 1, k]);
+                let actual =
+                    clover_short_tail_qmm(&padded_x.index(..rows), &w, &scales, &biases, &ids)
+                        .unwrap();
+                let expected = gather_qmm(
+                    &padded_x,
+                    &w,
+                    &scales,
+                    &biases,
+                    &padded_ids,
+                    true,
+                    64,
+                    4,
+                    true,
+                )
+                .unwrap()
+                .index(..rows);
+                assert_canonical_array_exact("live expert rows", &actual, &expected);
+            }
+        }
+    }
+
+    #[test]
+    fn clover_short_tail_matches_mlx_when_high_nibble_scale_underflows() {
+        let w =
+            Array::full::<u32>(&[2, 64, 64], &Array::from_slice(&[0xf0f0_f0f0_u32], &[])).unwrap();
+        let bf16 = |shape: &[i32], value: f32| {
+            Array::full::<f32>(shape, &Array::from_f32(value))
+                .unwrap()
+                .as_dtype(Dtype::Bfloat16)
+                .unwrap()
+        };
+        let scales = bf16(&[2, 64, 8], 1.73e-38);
+        let biases = bf16(scales.shape(), 0.0);
+        let x = bf16(&[144, 1, 512], 1e20);
+        let ids = ops::zeros_dtype(&[144], Dtype::Uint32).unwrap();
+        let actual = clover_short_tail_qmm(&x, &w, &scales, &biases, &ids).unwrap();
+        let expected = gather_qmm(&x, &w, &scales, &biases, &ids, true, 64, 4, true).unwrap();
+        assert_canonical_array_exact("high nibble near underflow", &actual, &expected);
+    }
+
+    #[test]
+    fn clover_expert_layout_preserves_live_slots_and_sorted_indices() {
+        for active in [1_u32, 7, 256] {
+            let ids: Vec<_> = (0..4096_u32)
+                .map(|slot| 255 - ((slot * 37 + slot / 8) % active))
+                .collect();
+            let input = Array::from_slice(&ids, &[4096]);
+            let order = ops::argsort_axis(&input, 0).unwrap();
+            let (source, experts, inverse) = clover_expert_tile_layout(&input, &order).unwrap();
+            mlx_rs::transforms::eval([&source, &experts, &inverse]).unwrap();
+            let (source, experts, inverse) = (
+                source.as_slice::<u32>(), experts.as_slice::<u32>(), inverse.as_slice::<u32>(),
+            );
+            assert!(experts.windows(2).all(|pair| pair[0] <= pair[1]));
+            assert!(source.iter().all(|&token| token < 512));
+            let mut used = vec![false; source.len()];
+            for (slot, &dest) in inverse.iter().enumerate() {
+                let dest = usize::try_from(dest).unwrap();
+                assert!(!used[dest], "duplicate destination");
+                used[dest] = true;
+                assert_eq!(experts[dest], ids[slot]);
+                assert_eq!(usize::try_from(source[dest]).unwrap(), slot / 8);
+            }
+        }
+    }
+
+    #[test]
+    fn clover_tiled_prefill_matches_reference_output_and_state() {
+        let t = 129;
+        let random = |shape: &[i32], dtype| {
+            mlx_rs::random::uniform::<f32, f32>(-0.25, 0.25, shape, None)
+                .unwrap()
+                .as_dtype(dtype)
+                .unwrap()
+        };
+        let q = random(&[1, t, 16, 128], Dtype::Bfloat16);
+        let k = random(q.shape(), Dtype::Bfloat16);
+        let v = random(&[1, t, 32, 128], Dtype::Bfloat16);
+        let a = random(&[1, t, 32], Dtype::Bfloat16);
+        let b = random(a.shape(), Dtype::Bfloat16);
+        let a_log = random(&[32], Dtype::Float32);
+        let dt_bias = random(&[32], Dtype::Float32);
+        let initial = random(&[1, 32, 128, 128], Dtype::Float32);
+        let (y, state) =
+            clover_gdn_prefill_rows8([&q, &k, &v, &a_log, &a, &dt_bias, &b, &initial], t).unwrap();
+        let (reference_y, reference_state, _) = gated_delta_kernel_ffi_with_tape(
+            &q, &k, &v, &a_log, &a, &dt_bias, &b, &initial, 1, t, 16, 128, 32, 128,
+        )
+        .unwrap();
+        assert_canonical_array_exact("tiled output", &y, &reference_y);
+        assert_canonical_array_exact("tiled recurrent state", &state, &reference_state);
     }
 
     /// DFlash verify must be bit-exact with AR decode. The verify path uses the
