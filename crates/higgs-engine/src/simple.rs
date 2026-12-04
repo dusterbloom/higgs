@@ -17,6 +17,8 @@ use higgs_models::{
     AnyCache, AnyModel, LogprobArrays, SamplingParams, Speculation, apply_penalties,
     cache::{SteppingKeyValueCache, turboquant_activation_threshold},
     dflash::{DFlashCache, DFlashConfig, DFlashDrafter, accept_prefix},
+    inkling2_2dsd::{Inkling2DsdDrafter, load_inkling2_2dsd_drafter},
+    inkling2_2dsd_decode::Inkling2DsdDecode,
     sample,
     spec_prefill::{
         HardKeepSpan, PrefillPlanMetadata, PrefillScoreConfig, PrefillScoreMode, SurvivalPlan,
@@ -1289,6 +1291,31 @@ fn stateless_mtp_family_eligible(
     logprobs: bool,
 ) -> bool {
     !constraint_active && !logprobs && params.temperature == 0.0 && !params.has_penalties()
+}
+
+/// Native Inkling 2DSD preserves the target's greedy output only. It does not
+/// yet own sampled-history, constraints, multimodal, logprob, or thinking
+/// transitions, so requests outside this domain stay on ordinary AR decoding.
+#[allow(clippy::float_cmp, clippy::fn_params_excessive_bools)]
+fn stateless_inkling2_2dsd_eligible(
+    params: &SamplingParams,
+    thinking_enabled: bool,
+    constraint_active: bool,
+    has_images: bool,
+    logprobs: bool,
+    pflash_active: bool,
+) -> bool {
+    !thinking_enabled
+        && !constraint_active
+        && !has_images
+        && !logprobs
+        && !pflash_active
+        && params.temperature == 0.0
+        && (params.top_p - 1.0).abs() <= f32::EPSILON
+        && params.top_k.is_none()
+        && params.min_p.is_none()
+        && !params.has_penalties()
+        && params.speculation.allows_dflash()
 }
 
 fn session_ledger_error(error: LedgerError) -> EngineError {
@@ -3125,6 +3152,12 @@ struct DFlashState {
     mask_token_id: i32,
 }
 
+/// Native VarLoop 2DSD state. It deliberately stays stateless at the engine
+/// boundary until its cache/session semantics have their own parity coverage.
+struct Inkling2DsdState {
+    drafter: Mutex<Inkling2DsdDrafter>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct DflashPromptPartition<'a> {
     prompt: &'a [u32],
@@ -3311,6 +3344,8 @@ pub struct SimpleEngine {
     /// Optional `DFlash` block-diffusion speculative decoding state, enabled
     /// when `HIGGS_DFLASH_PATH` points at a drafter checkpoint.
     dflash: Option<DFlashState>,
+    /// Native VarLoop 2DSD drafter, available only for Inkling2 targets.
+    inkling2_2dsd: Option<Inkling2DsdState>,
     /// Clover block-diffusion settings (`speculation = "diffusion"`); `Some`
     /// only for checkpoints that support block preview.
     clover: Option<CloverDiffusion>,
@@ -3978,16 +4013,85 @@ impl SimpleEngine {
             })
             .transpose()?;
 
-        // DFlash speculative decoding: load the drafter from the explicit path
-        // or HIGGS_DFLASH_PATH. generate_inner then dispatches to the
-        // draft-verify loop for unconstrained text generation.
+        // `draft_model` is family-routed: Inkling2 consumes the native VarLoop
+        // 2DSD sidecar while every other target retains the established DFlash
+        // loading path below.
+        let is_inkling2_target = matches!(&model, AnyModel::Inkling2(_));
         let dflash_environment = std::env::var("HIGGS_DFLASH_PATH").ok();
-        let dflash = resolve_optional_dflash_path(
+        let draft_path = resolve_optional_dflash_path(
             dflash_path,
-            dflash_environment.as_deref(),
+            dflash_environment.as_deref().filter(|_| !is_inkling2_target),
             higgs_models::progress::OptionalLoadPolicy::Allow,
         );
-        let dflash = if let Some(dp) = dflash {
+        let inkling2_2dsd = if is_inkling2_target {
+            if let Some(dp) = draft_path.as_deref() {
+                if let Some(optional_estimate) = begin_optional_model_load(
+                    dp,
+                    higgs_models::progress::OptionalModelKind::DFlash,
+                )? {
+                    let state = (|| -> Result<Inkling2DsdState, EngineError> {
+                        tracing::info!(drafter = %dp.display(), "Loading native Inkling 2DSD drafter");
+                        let drafter = load_inkling2_2dsd_drafter(dp).map_err(EngineError::Model)?;
+                        let AnyModel::Inkling2(target) = &model else {
+                            return Err(EngineError::Generation(
+                                "Inkling 2DSD target is not Inkling2".to_owned(),
+                            ));
+                        };
+                        Inkling2DsdDecode::validate_target(target, &drafter)
+                            .map_err(EngineError::Mlx)?;
+                        Ok(Inkling2DsdState {
+                            drafter: Mutex::new(drafter),
+                        })
+                    })();
+                    match state {
+                        Ok(state) => {
+                            let disposition = retain_optional_model_load(
+                                optional_estimate,
+                                higgs_models::progress::OptionalModelKind::DFlash,
+                            )?;
+                            if disposition
+                                == higgs_models::progress::OptionalModelDisposition::Retained
+                            {
+                                tracing::info!(drafter = %dp.display(), "Native Inkling 2DSD enabled");
+                                Some(state)
+                            } else {
+                                drop(state);
+                                maybe_clear_mlx_cache(true, "discarded optional Inkling 2DSD load");
+                                None
+                            }
+                        }
+                        Err(error) if optional_model_error_is_suppressed(&error) => {
+                            discard_optional_model_load(
+                                optional_estimate,
+                                higgs_models::progress::OptionalModelKind::DFlash,
+                            )?;
+                            maybe_clear_mlx_cache(true, "discarded optional Inkling 2DSD load");
+                            None
+                        }
+                        Err(error) => {
+                            discard_optional_model_load(
+                                optional_estimate,
+                                higgs_models::progress::OptionalModelKind::DFlash,
+                            )?;
+                            maybe_clear_mlx_cache(true, "discarded optional Inkling 2DSD load");
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // DFlash speculative decoding: load the drafter from the explicit path
+        // or HIGGS_DFLASH_PATH. Inkling2 uses the native sidecar above instead.
+        let dflash = if is_inkling2_target {
+            None
+        } else if let Some(dp) = draft_path {
             if let Some(optional_estimate) =
                 begin_optional_model_load(&dp, higgs_models::progress::OptionalModelKind::DFlash)?
             {
@@ -4308,6 +4412,7 @@ impl SimpleEngine {
             kv_cache_config,
             tuning,
             dflash,
+            inkling2_2dsd,
             clover,
             prefill_drafter,
             prefill_compression: prefill_mode,
@@ -10344,6 +10449,19 @@ impl SimpleEngine {
     ) -> Result<GenerationOutput, EngineError> {
         let params = self.with_pack_penalties(params);
         let params = &*params;
+        if max_tokens > 0
+            && self.inkling2_2dsd.is_some()
+            && stateless_inkling2_2dsd_eligible(
+                params,
+                enable_thinking,
+                constraint.is_some(),
+                image_batch.is_some(),
+                logprobs || top_logprobs.is_some(),
+                self.prefill_compression != PrefillCompressionMode::Off,
+            )
+        {
+            return self.generate_inkling2_2dsd(prompt_tokens, max_tokens, stop_sequences);
+        }
         let thinking_budget = params
             .thinking_budget
             .unwrap_or_else(|| self.default_thinking_budget());
@@ -16054,6 +16172,91 @@ impl SimpleEngine {
 }
 
 impl SimpleEngine {
+    /// Buffered native VarLoop 2DSD generation. The decoder verifies each
+    /// target transition canonically, so emitted greedy tokens remain exactly
+    /// target-authoritative while grouped verification parity is still pending.
+    fn generate_inkling2_2dsd(
+        &self,
+        prompt_tokens: &[u32],
+        max_tokens: u32,
+        stop_sequences: &[String],
+    ) -> Result<GenerationOutput, EngineError> {
+        const DRAFT_CAP: usize = 3;
+
+        let prompt_len = Self::prompt_len(prompt_tokens)?;
+        let state = self
+            .inkling2_2dsd
+            .as_ref()
+            .ok_or_else(|| EngineError::Generation("Inkling 2DSD state missing".to_owned()))?;
+        let mut model = lock_or_recover(&self.model);
+        let AnyModel::Inkling2(target) = &mut *model else {
+            return Err(EngineError::Generation(
+                "Inkling 2DSD target is not Inkling2".to_owned(),
+            ));
+        };
+        let _mlx_gate = RequestMlxExecution::acquire();
+        let mut drafter = lock_or_recover(&state.drafter);
+        let chunk_size = usize::try_from(self.tuning.chunked_prefill_chunk_size())
+            .map_err(|_| EngineError::Generation("invalid Inkling prefill chunk size".to_owned()))?;
+        let (mut decode, first) = Inkling2DsdDecode::prefill(
+            target,
+            &mut drafter,
+            prompt_tokens,
+            chunk_size,
+        )
+        .map_err(EngineError::Mlx)?;
+        let limit = usize::try_from(max_tokens).unwrap_or(usize::MAX);
+        let mut tokens = Vec::new();
+        let mut batch = vec![first];
+        let mut truncated = None;
+        let mut finish_reason = "length";
+        let (mut rounds, mut proposed, mut accepted) = (0usize, 0usize, 0usize);
+
+        'generate: loop {
+            for token in batch.drain(..) {
+                tokens.push(token);
+                if self.eos_token_ids.contains(&token) {
+                    finish_reason = "stop";
+                    break 'generate;
+                }
+                if !stop_sequences.is_empty()
+                    && let Some(text) = check_stop_sequences(&self.decode_tokens(&tokens)?, stop_sequences)
+                {
+                    truncated = Some(text);
+                    finish_reason = "stop";
+                    break 'generate;
+                }
+                if tokens.len() >= limit {
+                    break 'generate;
+                }
+            }
+            let pending = tokens.last().copied().ok_or_else(|| {
+                EngineError::Generation("Inkling 2DSD emitted no token".to_owned())
+            })?;
+            // One emitted token is always the verifier's successor.
+            let cap = DRAFT_CAP.min(limit.saturating_sub(tokens.len() + 1));
+            let round = decode.step(target, &mut drafter, pending, cap)
+                .map_err(EngineError::Mlx)?;
+            rounds += 1;
+            proposed += round.proposed;
+            accepted += round.accepted;
+            batch = round.tokens;
+        }
+        tracing::debug!(rounds, proposed, accepted, "Native Inkling 2DSD completed");
+        Ok(GenerationOutput {
+            text: match truncated {
+                Some(text) => text,
+                None => self.decode_tokens(&tokens)?,
+            },
+            finish_reason: finish_reason.to_owned(),
+            prompt_tokens: prompt_len,
+            completion_tokens: Self::completion_len(&tokens)?,
+            token_logprobs: None,
+            reasoning_content: None,
+            cached_prompt_tokens: 0,
+        })
+    }
+
     /// Buffered `DFlash` generation (non-streaming response path).
     fn generate_dflash_inner(
         &self,
@@ -16211,7 +16414,8 @@ mod tests {
         resolve_optional_dflash_path, resolve_pflash_full_score_max_tokens,
         resolve_pflash_min_free_memory_mb, resolve_speculation_route, retained_kv_storage_at,
         select_continuation_candidate, session_prefill_strategy, session_prompt_trace_metrics,
-        stateless_mtp_family_eligible, token_divergence_diagnostic, with_chat_terminator,
+        stateless_inkling2_2dsd_eligible, stateless_mtp_family_eligible,
+        token_divergence_diagnostic, with_chat_terminator,
     };
 
     #[test]
@@ -16225,6 +16429,39 @@ mod tests {
         thread::sleep(Duration::from_millis(600));
 
         assert_eq!(stop.check(), None);
+    }
+
+    #[test]
+    fn inkling2_2dsd_is_limited_to_plain_greedy_generation() {
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            ..SamplingParams::default()
+        };
+        assert!(stateless_inkling2_2dsd_eligible(
+            &greedy, false, false, false, false, false,
+        ));
+        assert!(!stateless_inkling2_2dsd_eligible(
+            &greedy, true, false, false, false, false,
+        ));
+        assert!(!stateless_inkling2_2dsd_eligible(
+            &greedy, false, true, false, false, false,
+        ));
+        assert!(!stateless_inkling2_2dsd_eligible(
+            &greedy, false, false, true, false, false,
+        ));
+        assert!(!stateless_inkling2_2dsd_eligible(
+            &greedy, false, false, false, true, false,
+        ));
+        assert!(!stateless_inkling2_2dsd_eligible(
+            &greedy, false, false, false, false, true,
+        ));
+        let sampled = SamplingParams {
+            temperature: 0.7,
+            ..greedy
+        };
+        assert!(!stateless_inkling2_2dsd_eligible(
+            &sampled, false, false, false, false, false,
+        ));
     }
 
     #[test]
@@ -17612,6 +17849,7 @@ mod tests {
                 RequestedMlxProfile::Baseline,
             ),
             dflash: None,
+            inkling2_2dsd: None,
             clover: None,
             prefill_drafter: None,
             prefill_compression: PrefillCompressionMode::Off,

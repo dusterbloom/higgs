@@ -117,13 +117,15 @@ pub struct Inkling2TextArgs {
 }
 
 /// `loop_config` from the checkpoint: `core_start`, `core_end`, `num_passes`,
-/// `gate_rank` (`is_varloop` and unknown fields are ignored).
+/// `gate_rank` and the variable-loop checkpoint marker.
 #[derive(Debug, Clone, Deserialize)]
 pub struct InklingLoopConfig {
     pub core_start: i32,
     pub core_end: i32,
     pub num_passes: i32,
     pub gate_rank: i32,
+    #[serde(default)]
+    pub is_varloop: bool,
 }
 
 impl Inkling2TextArgs {
@@ -1981,6 +1983,12 @@ pub enum InklingLayerCache {
         kv: SteppingKeyValueCache,
         conv: InklingConvState,
     },
+    /// Earlier passes keep their convolution state and read the final pass's KV.
+    Shared {
+        owner: usize,
+        offset: i32,
+        conv: InklingConvState,
+    },
 }
 
 impl InklingRotatingCache {
@@ -2039,19 +2047,20 @@ impl InklingConvState {
 }
 
 impl InklingLayerCache {
+    fn conv_mut(&mut self) -> &mut InklingConvState {
+        match self {
+            Self::Sliding { conv, .. } | Self::Full { conv, .. } | Self::Shared { conv, .. } => conv,
+        }
+    }
+
     pub(crate) fn begin_verify(&mut self) {
-        let conv = match self {
-            Self::Sliding { conv, .. } | Self::Full { conv, .. } => conv,
-        };
-        conv.verify_windows = Some([const { None }; 4]);
+        self.conv_mut().verify_windows = Some([const { None }; 4]);
     }
 
     /// The rotating cache evicts old rows before appending, regardless of
     /// verification width. Only the rejected suffix needs to be removed.
     pub(crate) fn commit_verified(&mut self, rejected: usize) {
-        let conv = match self {
-            Self::Sliding { conv, .. } | Self::Full { conv, .. } => conv,
-        };
+        let conv = self.conv_mut();
         if let Some(windows) = conv.verify_windows.take() {
             if rejected == 0 {
                 return;
@@ -2081,9 +2090,12 @@ impl InklingLayerCache {
                 t
             }
             Self::Full { kv, .. } => kv.eval_targets(),
+            Self::Shared { .. } => Vec::with_capacity(4),
         };
         targets.extend(match self {
-            Self::Sliding { conv, .. } | Self::Full { conv, .. } => conv.eval_targets(),
+            Self::Sliding { conv, .. } | Self::Full { conv, .. } | Self::Shared { conv, .. } => {
+                conv.eval_targets()
+            }
         });
         targets
     }
@@ -2097,9 +2109,12 @@ impl InklingLayerCache {
                 .map(mlx_rs::Array::nbytes)
                 .fold(0usize, usize::saturating_add),
             Self::Full { kv, .. } => kv.estimated_bytes(),
+            Self::Shared { .. } => 0,
         };
         let conv = match self {
-            Self::Sliding { conv, .. } | Self::Full { conv, .. } => conv.approx_bytes(),
+            Self::Sliding { conv, .. } | Self::Full { conv, .. } | Self::Shared { conv, .. } => {
+                conv.approx_bytes()
+            }
         };
         kv.saturating_add(conv)
     }
@@ -2109,6 +2124,7 @@ impl InklingLayerCache {
         match self {
             Self::Sliding { kv, .. } => kv.offset,
             Self::Full { kv, .. } => KeyValueCache::offset(kv),
+            Self::Shared { offset, .. } => *offset,
         }
     }
 
@@ -2119,6 +2135,9 @@ impl InklingLayerCache {
         match self {
             Self::Sliding { kv, .. } => kv.trim_by(count),
             Self::Full { kv, .. } => kv.trim_by(count),
+            Self::Shared { offset, .. } => {
+                *offset = offset.saturating_sub(i32::try_from(count).unwrap_or(i32::MAX)).max(0);
+            }
         }
     }
 
@@ -2130,6 +2149,11 @@ impl InklingLayerCache {
             },
             Self::Full { kv, conv } => Self::Full {
                 kv: cache_deep_clone(kv),
+                conv: conv.try_deep_clone()?,
+            },
+            Self::Shared { owner, offset, conv } => Self::Shared {
+                owner: *owner,
+                offset: *offset,
                 conv: conv.try_deep_clone()?,
             },
         })
@@ -2322,6 +2346,12 @@ impl Inkling2CausalLM {
     }
 
     pub fn make_cache(&self) -> Vec<Option<InklingLayerCache>> {
+        let share_loop_kv = std::env::var_os("HIGGS_INKLING_LAST_LOOP_KV")
+            .is_some_and(|value| value == "1");
+        self.make_cache_with_last_loop_kv(share_loop_kv)
+    }
+
+    fn make_cache_with_last_loop_kv(&self, share_loop_kv: bool) -> Vec<Option<InklingLayerCache>> {
         let use_slab = std::env::var_os("HIGGS_INKLING_KV_SLAB").map_or_else(
             || {
                 inkling_mini_prefill_default(&self.args.text_config)
@@ -2333,9 +2363,26 @@ impl Inkling2CausalLM {
             },
             |value| value == "1",
         );
+        let shared_core = self.args.text_config.loop_config.as_ref().and_then(|cfg| {
+            let first = usize::try_from(cfg.core_start).ok()?;
+            let width = usize::try_from(cfg.core_end.checked_sub(cfg.core_start)?).ok()?;
+            let earlier_passes = usize::try_from(cfg.num_passes.checked_sub(1)?).ok()?;
+            let final_pass = first.checked_add(width.checked_mul(earlier_passes)?)?;
+            (share_loop_kv && width > 0).then_some((first..final_pass, final_pass, width))
+        });
         self.visits
             .iter()
-            .map(|&layer| {
+            .enumerate()
+            .map(|(visit, &layer)| {
+                if let Some((early, final_pass, width)) = &shared_core
+                    && early.contains(&visit)
+                {
+                    return Some(InklingLayerCache::Shared {
+                        owner: final_pass + (visit - early.start) % width,
+                        offset: 0,
+                        conv: InklingConvState::default(),
+                    });
+                }
                 let is_local = self.schedule[usize::try_from(layer).unwrap_or(0)];
                 Some(if is_local {
                     InklingLayerCache::Sliding {
@@ -2600,9 +2647,19 @@ impl Inkling2CausalLM {
         self.tap_capture = Some((tap_layers.to_vec(), Vec::new(), dspark));
         let walked = self.forward_inner(inputs, cache.as_mut_slice());
         let (_, collected, _) = self.tap_capture.take().unwrap_or_default();
-        let (h, blocks) = walked?;
-        let pooled = self.pool_hidden(&h, blocks.as_ref())?;
         let n_visits = self.visits.len();
+        let (h, blocks) = walked?;
+        // A final-row-only projection uses the same shapes as greedy forward
+        // unless a drafter explicitly needs the pooled rows as a feature.
+        let (h, blocks) = if !all_logits && !tap_layers.contains(&n_visits) {
+            (
+                h.index((.., -1.., ..)),
+                blocks.map(|bs| bs.index((.., .., -1.., ..))),
+            )
+        } else {
+            (h, blocks)
+        };
+        let pooled = self.pool_hidden(&h, blocks.as_ref())?;
         let mut taps = Vec::with_capacity(tap_layers.len());
         for &want in tap_layers {
             if want == n_visits {
@@ -2645,10 +2702,13 @@ impl Inkling2CausalLM {
             .filter(|&&l| l == is_local)
             .count()
             - 1;
-        let slot = cache.get_mut(visit_idx).ok_or_else(|| {
-            Exception::custom("inkling2 cache slice shorter than the visit schedule")
-        })?;
-        let Some(slot) = slot.as_mut() else {
+        let Some((slot, later_slots)) = cache
+            .get_mut(visit_idx..)
+            .and_then(<[_]>::split_first_mut)
+        else {
+            return Err(Exception::custom("inkling2 cache slice shorter than the visit schedule"));
+        };
+        let Some(slot) = slot else {
             return Err(Exception::custom(
                 "inkling2 forward requires a cache (pass make_cache() slots)",
             ));
@@ -2661,13 +2721,43 @@ impl Inkling2CausalLM {
                 collected.push((visit_idx, x.clone()));
             }
         }
+        // The final pass has not visited this layer yet. An early pass sees
+        // that committed history plus its own new rows in a temporary cache.
+        let mut scratch = if let InklingLayerCache::Shared { owner, conv, .. } = slot {
+            let history = owner
+                .checked_sub(visit_idx + 1)
+                .and_then(|index| later_slots.get(index))
+                .and_then(Option::as_ref);
+            Some(match history {
+                Some(InklingLayerCache::Sliding { kv, .. }) => InklingLayerCache::Sliding {
+                    kv: kv.clone(),
+                    conv: std::mem::take(conv),
+                },
+                Some(InklingLayerCache::Full { kv, .. }) => InklingLayerCache::Full {
+                    kv: kv.clone(),
+                    conv: std::mem::take(conv),
+                },
+                _ => return Err(Exception::custom("inkling2 shared KV has no final-pass cache")),
+            })
+        } else {
+            None
+        };
+        let attention_slot = scratch.as_mut().unwrap_or(&mut *slot);
         let out = if is_local {
             let l = &mut self.model.local_layers[pos];
-            Self::forward_local(l, &self.args.text_config, x, block_states, slot, layer, messages)
+            Self::forward_local(
+                l, &self.args.text_config, x, block_states, attention_slot, layer, messages,
+            )
         } else {
             let l = &mut self.model.global_layers[pos];
-            Self::forward_global(l, &self.args.text_config, x, block_states, slot, layer, messages)
+            Self::forward_global(
+                l, &self.args.text_config, x, block_states, attention_slot, layer, messages,
+            )
         };
+        if let (InklingLayerCache::Shared { conv, offset, .. }, Some(mut scratch)) = (slot, scratch) {
+            *conv = std::mem::take(scratch.conv_mut());
+            *offset = scratch.offset();
+        }
         if std::env::var_os("HIGGS_INKLING_TRACE").is_some() {
             if let Ok((h, _)) = &out {
                 if let Ok(h32) = h.as_dtype(Dtype::Float32) {
@@ -3428,6 +3518,7 @@ mod tests {
             core_end: 4,
             num_passes: 3,
             gate_rank: 8,
+            is_varloop: false,
         });
         args
     }
@@ -3777,6 +3868,41 @@ mod tests {
             let diff = max_abs_diff(&actual, &expected);
             assert!(diff < 4e-3, "commit {committed} rows: {diff}");
         }
+    }
+
+    #[test]
+    fn last_loop_cache_keeps_one_kv_per_physical_layer() -> Result<(), Exception> {
+        let mut model = tiny_model(looped_text_args());
+        let mut cache = model.make_cache_with_last_loop_kv(true);
+        let mut stock = model.make_cache_with_last_loop_kv(false);
+        let input = tokens(21, 120);
+        let prompt = input.index((.., ..8));
+        let shared_logits = model.forward(&prompt, None, &mut cache)?;
+        let stock_logits = model.forward(&prompt, None, &mut stock)?;
+        assert_eq!(max_abs_diff(&shared_logits, &stock_logits), 0.0);
+        model.forward(&input.index((.., 8..16)), None, &mut cache)?.eval()?;
+        let kv_slots = cache.iter().flatten().filter(|slot| slot.eval_targets().len() > 4).count();
+        assert_eq!(kv_slots, 8);
+
+        let mut reference = cache
+            .iter()
+            .map(|slot| slot.as_ref().map(InklingLayerCache::try_deep_clone).transpose())
+            .collect::<Result<Vec<_>, _>>()?;
+        for slot in cache.iter_mut().flatten() {
+            slot.begin_verify();
+        }
+        model.forward_all_logits(&input.index((.., 16..20)), None, &mut cache)?.eval()?;
+        for slot in cache.iter_mut().flatten() {
+            slot.commit_verified(3);
+            assert_eq!(slot.offset(), 17);
+        }
+        model.forward(&input.index((.., 16..17)), None, &mut reference)?.eval()?;
+        let next = input.index((.., 20..));
+        let actual = model.forward(&next, None, &mut cache)?;
+        let expected = model.forward(&next, None, &mut reference)?;
+        let diff = max_abs_diff(&actual, &expected);
+        assert!(diff < 4e-3, "rollback diverged: {diff}");
+        Ok(())
     }
 
     #[test]

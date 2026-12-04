@@ -3279,6 +3279,7 @@ mod tests {
         match cache {
             AnyCache::KV(v) => v.len(),
             AnyCache::Hybrid(v) => v.len(),
+            AnyCache::Inkling(v) => v.len(),
         }
     }
 
@@ -3295,6 +3296,7 @@ mod tests {
                     _ => None,
                 })
                 .unwrap_or(0),
+            AnyCache::Inkling(layers) => layers.iter().flatten().next().map_or(0, |c| c.offset()),
         }
     }
 
@@ -3493,7 +3495,7 @@ mod tests {
                     assert_eq!(kv.values().unwrap().shape(), &[1, 2, 96, 8]);
                 }
             }
-            AnyCache::Hybrid(_) => panic!("Expected KV cache"),
+            AnyCache::Hybrid(_) | AnyCache::Inkling(_) => panic!("Expected KV cache"),
         }
     }
 
@@ -3529,7 +3531,7 @@ mod tests {
                     }
                 }
             }
-            AnyCache::KV(_) => panic!("Expected Hybrid cache"),
+            AnyCache::KV(_) | AnyCache::Inkling(_) => panic!("Expected Hybrid cache"),
         }
     }
 
@@ -4019,7 +4021,7 @@ mod tests {
     fn cache_keys(cache: &AnyCache, layer: usize) -> Array {
         match cache {
             AnyCache::KV(layers) => layers[layer].as_ref().unwrap().keys().unwrap().clone(),
-            AnyCache::Hybrid(_) => panic!("expected KV"),
+            AnyCache::Hybrid(_) | AnyCache::Inkling(_) => panic!("expected KV"),
         }
     }
 

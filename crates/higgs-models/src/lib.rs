@@ -111,6 +111,8 @@ pub mod verify_rope_probe {
     }
 }
 pub mod inkling2;
+pub mod inkling2_2dsd;
+pub mod inkling2_2dsd_decode;
 pub mod inkling2_dspark;
 pub mod lfm2_moe;
 pub mod lfm3;
