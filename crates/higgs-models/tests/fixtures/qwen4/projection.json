@@ -1,0 +1,28 @@
+{
+  "bits": 3,
+  "byte_ranges": {
+    "biases": [
+      1428031870,
+      1428031997
+    ],
+    "scales": [
+      1326496062,
+      1326496189
+    ],
+    "weight": [
+      954934398,
+      954935933
+    ]
+  },
+  "group_size": 64,
+  "mlx_version": "0.30.6",
+  "mode": "affine",
+  "model": "mlx-community/Qwen4-35B-A3B-3bit-text",
+  "revision": "4516e87f30a760cf71d80a71b3f36fbdd866242a",
+  "rows": [
+    0,
+    1
+  ],
+  "shard": "model-00003-of-00005.safetensors",
+  "tensor": "model.layers.11.self_attn.indexer.index_qk_proj"
+}

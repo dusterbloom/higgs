@@ -297,6 +297,9 @@ impl DiskPrefixStore {
         if block_size_usize == 0 {
             return Ok(None);
         }
+        if matches!(prototype, AnyCache::Qwen4(_)) {
+            return Ok(None);
+        }
         let max_len = tokens.len() / block_size_usize * block_size_usize;
         let mut candidate_len = max_len;
         while candidate_len >= block_size_usize {
@@ -413,7 +416,7 @@ impl DiskPrefixStore {
             // inkling2 prefixes (sliding ring + conv windows) are not
             // disk-persistable yet; declining keeps the request on the
             // ordinary prefill path.
-            AnyCache::Inkling(_) => Ok(None),
+            AnyCache::Inkling(_) | AnyCache::Qwen4(_) => Ok(None),
         }
     }
 
@@ -603,6 +606,11 @@ enum PrototypeLayer {
 
 fn cache_layers(cache: &AnyCache) -> std::io::Result<Vec<DiskLayer<'_>>> {
     let layers = match cache {
+        AnyCache::Qwen4(_) => {
+            return Err(std::io::Error::other(
+                "the disk cache format omits Qwen4 PLE and indexer state",
+            ));
+        }
         AnyCache::Inkling(_) => {
             return Err(std::io::Error::other(
                 "inkling2 prefixes cannot be persisted yet",
@@ -655,6 +663,11 @@ fn cache_kv_layer(kv: &SteppingKeyValueCache) -> std::io::Result<DiskLayer<'_>> 
 
 fn prototype_layers(cache: &AnyCache) -> std::io::Result<Vec<PrototypeLayer>> {
     let layers = match cache {
+        AnyCache::Qwen4(_) => {
+            return Err(std::io::Error::other(
+                "the disk cache format omits Qwen4 PLE and indexer state",
+            ));
+        }
         AnyCache::Inkling(_) => {
             return Err(std::io::Error::other(
                 "inkling2 prefixes cannot be restored yet",

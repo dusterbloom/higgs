@@ -392,7 +392,7 @@ pub fn model_load_estimate(
             "qwen3_5_vl" | "qwen3_vl" | "qwen2_5_vl" | "llava-qwen2" | "gemma3" | "gemma3_text"
             | "gemma4" | "gemma4_text" | "gemma4_unified" => LoaderWorkspaceKind::FullArtifact,
             "qwen2" | "qwen3" | "llama" | "mistral" | "nanbeige" | "qwen3_moe" | "gemma2"
-            | "phi3" | "starcoder2" | "deepseek_v2" | "lfm2_moe" => {
+            | "phi3" | "starcoder2" | "deepseek_v2" | "lfm2_moe" | "qwen4_moe" => {
                 LoaderWorkspaceKind::StandardStream
             }
             _ => LoaderWorkspaceKind::Unknown,
@@ -400,6 +400,22 @@ pub fn model_load_estimate(
     };
     let mut estimate =
         finish_load_estimate(artifact_bytes, largest_selected_shard_bytes, workspace_kind)?;
+    if model_type == "qwen4_moe" {
+        let mut resident = 0_u64;
+        let mut largest_resident_shard = 0;
+        for (path, file_bytes) in &files {
+            let bytes = qwen4_resident_shard_bytes(path, *file_bytes)
+                .ok_or(ModelLoadEstimateError::InvalidArtifact)?;
+            resident = resident
+                .checked_add(bytes)
+                .ok_or(ModelLoadEstimateError::ArithmeticOverflow)?;
+            largest_resident_shard = largest_resident_shard.max(bytes);
+        }
+        estimate.workspace_upper_bound_bytes = largest_resident_shard;
+        estimate.required_process_bytes = resident
+            .checked_add(largest_resident_shard)
+            .ok_or(ModelLoadEstimateError::ArithmeticOverflow)?;
+    }
     // Native trellis resident memory is the architecture-derived estimate
     // (experts stay packed: ~9-10 GiB for the released 35B, shared with
     // doctor so the two can never disagree); the safetensors side is an
@@ -423,6 +439,22 @@ pub fn model_load_estimate(
             .min(largest_selected_shard_bytes);
     }
     Ok(estimate)
+}
+
+/// Keep all header bytes in the bound. Only text tensors actually materialized
+/// by the Qwen4 loader need a resident weight buffer and streaming workspace.
+fn qwen4_resident_shard_bytes(path: &Path, file_bytes: u64) -> Option<u64> {
+    let (header_bytes, entries) = read_safetensors_header(path, file_bytes)?;
+    let mut bytes = header_bytes.checked_add(8)?;
+    for (name, tensor) in entries {
+        if higgs_models::qwen4::is_resident_text_tensor(&name) {
+            let offsets = tensor.get("data_offsets")?.as_array()?;
+            let start = offsets.first()?.as_u64()?;
+            let end = offsets.get(1)?.as_u64()?;
+            bytes = bytes.checked_add(end.checked_sub(start)?)?;
+        }
+    }
+    Some(bytes)
 }
 
 fn finish_load_estimate(
@@ -554,8 +586,18 @@ impl EngineCostDescription {
         decode_workspace_bytes: u64,
         transient_prefill: TransientPrefillEstimate,
     ) -> Option<Self> {
-        let mut cost = Self::fp16_from_model_dir(
-            model_dir,
+        let metadata = ModelMetadata::from_model_dir(model_dir);
+        if metadata.model_type.as_deref() == Some("qwen4_moe") {
+            return qwen4_cache_cost(
+                model_dir,
+                qwen4_activation_bytes(model_dir).unwrap_or(4),
+                fixed_live_session_bytes,
+                decode_workspace_bytes,
+                transient_prefill,
+            );
+        }
+        let mut cost = Self::fp16_from_metadata(
+            &metadata,
             fixed_live_session_bytes,
             decode_workspace_bytes,
             transient_prefill,
@@ -582,6 +624,29 @@ impl EngineCostDescription {
         transient_prefill: TransientPrefillEstimate,
     ) -> Option<Self> {
         let metadata = ModelMetadata::from_model_dir(model_dir);
+        if metadata.model_type.as_deref() == Some("qwen4_moe") {
+            return qwen4_cache_cost(
+                model_dir,
+                2,
+                fixed_live_session_bytes,
+                decode_workspace_bytes,
+                transient_prefill,
+            );
+        }
+        Self::fp16_from_metadata(
+            &metadata,
+            fixed_live_session_bytes,
+            decode_workspace_bytes,
+            transient_prefill,
+        )
+    }
+
+    fn fp16_from_metadata(
+        metadata: &ModelMetadata,
+        fixed_live_session_bytes: u64,
+        decode_workspace_bytes: u64,
+        transient_prefill: TransientPrefillEstimate,
+    ) -> Option<Self> {
         let layers = u64::try_from(metadata.num_hidden_layers?).ok()?;
         let kv_heads = u64::try_from(metadata.num_key_value_heads?).ok()?;
         let head_dim = u64::try_from(metadata.head_dim?).ok()?;
@@ -641,6 +706,112 @@ impl EngineCostDescription {
     pub fn persistent_bytes(&self, tokens: u64) -> Option<u64> {
         self.persistent_bytes_per_token.checked_mul(tokens)
     }
+}
+
+/// Cache tensors follow MLX type promotion. A uniform BF16 or F16 backbone uses
+/// two bytes per activation; mixed precision, F32, or missing headers require four.
+fn qwen4_activation_bytes(model_dir: &Path) -> Option<u64> {
+    let mut seen_float = None;
+    for (path, file_bytes) in strict_selected_model_artifact_files(model_dir, false)? {
+        let (_, entries) = read_safetensors_header(&path, file_bytes)?;
+        for (name, tensor) in entries {
+            if !(name.starts_with("model.layers.")
+                || name.starts_with("model.hyper_connection_mixer.")
+                || name.starts_with("model.embed_tokens."))
+            {
+                continue;
+            }
+            let dtype = tensor.get("dtype")?.as_str()?;
+            match dtype {
+                "U32" => continue, // affine packed weights
+                "BF16" | "F16" => {
+                    let is_bf16 = dtype == "BF16";
+                    if seen_float
+                        .replace(is_bf16)
+                        .is_some_and(|old| old != is_bf16)
+                    {
+                        return Some(4);
+                    }
+                }
+                _ => return Some(4),
+            }
+        }
+    }
+    seen_float.map(|_| 2)
+}
+
+fn qwen4_cache_cost(
+    model_dir: &Path,
+    element_bytes: u64,
+    fixed_live_session_bytes: u64,
+    decode_workspace_bytes: u64,
+    transient_prefill: TransientPrefillEstimate,
+) -> Option<EngineCostDescription> {
+    let file = std::fs::File::open(model_dir.join("config.json")).ok()?;
+    let config: higgs_models::qwen4::Config = serde_json::from_reader(file).ok()?;
+    config.validate().ok()?;
+    let c = config.text_config;
+    let size = |n: i32| u64::try_from(n).ok();
+    let linear = u64::try_from(
+        c.layer_types
+            .iter()
+            .filter(|t| *t == "linear_attention")
+            .count(),
+    )
+    .ok()?;
+    let full = size(c.num_hidden_layers)?.checked_sub(linear)?;
+
+    // Full K/V and raw index keys grow every token. Pooled index keys grow
+    // only after a complete block; round up the amortized slope for a bound.
+    let kv = size(c.num_key_value_heads)?
+        .checked_mul(size(c.head_dim)?)?
+        .checked_mul(2)?;
+    let index = size(c.indexer_kv_heads)?.checked_mul(size(c.indexer_head_dim)?)?;
+    let index_bytes = full.checked_mul(index)?.checked_mul(element_bytes)?;
+    let persistent_bytes_per_token = full
+        .checked_mul(kv)?
+        .checked_mul(element_bytes)?
+        .checked_add(index_bytes)?
+        .checked_add(index_bytes.div_ceil(size(c.indexer_compress_ratio)?))?;
+
+    // FP32 GDN matrices plus activation-precision Q/K/V convolution history.
+    let v_heads = size(c.linear_num_value_heads)?;
+    let k_dim = size(c.linear_key_head_dim)?;
+    let v_width = v_heads.checked_mul(size(c.linear_value_head_dim)?)?;
+    let qk_width = size(c.linear_num_key_heads)?
+        .checked_mul(k_dim)?
+        .checked_mul(2)?;
+    let conv_bytes = qk_width
+        .checked_add(v_width)?
+        .checked_mul(size(c.linear_conv_kernel_dim)?.checked_sub(1)?)?
+        .checked_mul(element_bytes)?;
+    let recurrent_bytes = v_width
+        .checked_mul(k_dim)?
+        .checked_mul(4)?
+        .checked_add(conv_bytes)?
+        .checked_mul(linear)?;
+
+    // PLE keeps original i32 IDs and a dilated convolution over residual streams.
+    let ngram = size(c.ngram_size)?;
+    let ple_ids = ngram.checked_sub(1)?.checked_mul(4)?;
+    let ple_bytes = size(c.ple_conv_kernel_size)?
+        .checked_sub(1)?
+        .checked_mul(ngram)?
+        .checked_mul(size(c.hc_count)?)?
+        .checked_mul(size(c.hidden_size)?)?
+        .checked_mul(element_bytes)?
+        .checked_add(ple_ids)?
+        .checked_mul(u64::try_from(c.ple_layer_ids.len()).ok()?)?;
+
+    // Qwen4 stores exact-length immutable cache arrays, without dense-KV slab rounding.
+    Some(EngineCostDescription {
+        fixed_live_session_bytes: fixed_live_session_bytes
+            .checked_add(recurrent_bytes)?
+            .checked_add(ple_bytes)?,
+        persistent_bytes_per_token,
+        decode_workspace_bytes,
+        transient_prefill,
+    })
 }
 
 fn parse_positive_chunked_prefill_value(raw: Option<&str>, default: i32) -> i32 {
@@ -847,7 +1018,7 @@ impl ModelMetadata {
     fn is_moe(&self) -> bool {
         matches!(
             self.model_type.as_deref(),
-            Some("qwen3_moe" | "qwen3_5_moe" | "deepseek_v2" | "lfm2_moe")
+            Some("qwen3_moe" | "qwen3_5_moe" | "qwen4_moe" | "deepseek_v2" | "lfm2_moe")
         )
     }
 
@@ -858,7 +1029,7 @@ impl ModelMetadata {
     fn is_hybrid_attention(&self) -> bool {
         matches!(
             self.model_type.as_deref(),
-            Some("qwen3_next" | "qwen3_5" | "qwen3_5_moe")
+            Some("qwen3_next" | "qwen3_5" | "qwen3_5_moe" | "qwen4_moe")
         )
     }
 
@@ -1353,7 +1524,10 @@ fn strict_model_artifact_files_with_validation(
     (!files.is_empty()).then_some(files)
 }
 
-fn validate_safetensors_header(path: &Path, file_bytes: u64) -> Option<()> {
+fn read_safetensors_header(
+    path: &Path,
+    file_bytes: u64,
+) -> Option<(u64, serde_json::Map<String, serde_json::Value>)> {
     use std::io::Read;
 
     let mut file = std::fs::File::open(path).ok()?;
@@ -1366,8 +1540,11 @@ fn validate_safetensors_header(path: &Path, file_bytes: u64) -> Option<()> {
     let header_len = usize::try_from(header_bytes).ok()?;
     let mut header = vec![0_u8; header_len];
     file.read_exact(&mut header).ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&header).ok()?;
-    let entries = json.as_object()?;
+    Some((header_bytes, serde_json::from_slice(&header).ok()?))
+}
+
+fn validate_safetensors_header(path: &Path, file_bytes: u64) -> Option<()> {
+    let (header_bytes, entries) = read_safetensors_header(path, file_bytes)?;
     let payload_bytes = file_bytes.checked_sub(8 + header_bytes)?;
     let mut ranges = Vec::new();
     for (name, value) in entries {
@@ -2221,6 +2398,103 @@ mod tests {
     #[test]
     fn model_memory_footprint_rejects_artifact_sum_overflow() {
         assert_eq!(checked_artifact_total(u64::MAX, 1), None);
+    }
+
+    fn qwen4_mini() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../higgs-models/tests/fixtures/qwen4/mini-mlx")
+    }
+
+    fn qwen4_test_transient() -> TransientPrefillEstimate {
+        TransientPrefillEstimate {
+            base_bytes: 0,
+            bytes_per_prompt_token: 0,
+            bytes_per_chunk_token: 0,
+            max_prompt_tokens: 1_048_576,
+            max_chunk_tokens: 1024,
+        }
+    }
+
+    #[test]
+    fn qwen4_35b_batch_one_cache_cost() {
+        let temp = TempDir::new().unwrap();
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(qwen4_mini().join("config.json")).unwrap()).unwrap();
+        // Geometry of mlx-community/Qwen4-35B-A3B-3bit-text at 4516e87f.
+        let c = config["text_config"].as_object_mut().unwrap();
+        c.extend(serde_json::json!({
+            "num_hidden_layers": 40, "hidden_size": 2048, "hc_count": 4,
+            "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+            "indexer_head_dim": 128, "indexer_kv_heads": 1, "indexer_compress_ratio": 4,
+            "indexer_budget": 2048, "linear_num_key_heads": 16, "linear_key_head_dim": 128,
+            "linear_num_value_heads": 32, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
+            "ple_layer_ids": [2], "ple_conv_kernel_size": 4, "ngram_size": 3,
+            "layer_types": (0..40).map(|i| if i % 4 == 3 { "full_attention" } else { "linear_attention" }).collect::<Vec<_>>(),
+        }).as_object().unwrap().clone());
+        write_json(&temp.path().join("config.json"), &config).unwrap();
+        let measure =
+            |dir| EngineCostDescription::fp16_from_model_dir(dir, 0, 0, qwen4_test_transient());
+        let cost = measure(temp.path()).unwrap();
+        assert_eq!(cost.fixed_live_session_bytes, 64_536_584);
+        assert_eq!(cost.persistent_bytes_per_token, 23_680);
+        assert_eq!(
+            cost.fixed_live_session_bytes + cost.persistent_bytes(4096).unwrap(),
+            161_529_864
+        );
+
+        // A schedule can differ from full_attention_interval. The model
+        // consumes layer_types, so capacity must also follow it.
+        config["text_config"]["layer_types"][0] = serde_json::json!("indexed_attention");
+        write_json(&temp.path().join("config.json"), &config).unwrap();
+        let changed = measure(temp.path()).unwrap();
+        assert_eq!(changed.persistent_bytes_per_token, 26_048);
+        assert_eq!(changed.fixed_live_session_bytes, 62_390_280);
+
+        config["text_config"]["indexer_compress_ratio"] = serde_json::json!(0);
+        write_json(&temp.path().join("config.json"), &config).unwrap();
+        assert_eq!(measure(temp.path()), None);
+    }
+
+    #[test]
+    fn qwen4_runtime_cost_bounds_evaluated_cache_at_block_boundaries() {
+        let fixture = qwen4_mini();
+        let cost =
+            EngineCostDescription::runtime_from_model_dir(&fixture, 0, 0, qwen4_test_transient())
+                .unwrap();
+        assert_eq!(cost.fixed_live_session_bytes, 8_744);
+        assert_eq!(cost.persistent_bytes_per_token, 42);
+        let _exec = higgs_models::mlx_exec::acquire();
+        let model = higgs_models::qwen4::load(&fixture).unwrap();
+        let mut cache = model.make_cache();
+        for n in 1_u64..=12 {
+            let ids = mlx_rs::Array::from_slice(&[7_u32], &[1, 1]);
+            let logits = model.forward(&ids, &mut cache).unwrap();
+            let mut arrays = cache.eval_targets();
+            arrays.push(&logits);
+            higgs_models::mlx_exec::eval(arrays).unwrap();
+            let actual: u64 = cache.eval_targets().iter().map(|a| a.nbytes() as u64).sum();
+            let estimate = cost.fixed_live_session_bytes + cost.persistent_bytes(n).unwrap();
+            assert!(actual <= estimate, "token {n}: {actual} > {estimate}");
+            if n % 4 == 0 {
+                assert_eq!(actual, estimate, "complete pooled block at token {n}");
+            }
+        }
+        let missing = TempDir::new().unwrap();
+        fs::copy(
+            fixture.join("config.json"),
+            missing.path().join("config.json"),
+        )
+        .unwrap();
+        // Missing dtype evidence uses four bytes for activations. Recurrent
+        // state and token history stay at four bytes independently of weights.
+        let conservative = EngineCostDescription::runtime_from_model_dir(
+            missing.path(),
+            0,
+            0,
+            qwen4_test_transient(),
+        )
+        .unwrap();
+        assert_eq!(conservative.persistent_bytes_per_token, 84);
+        assert_eq!(conservative.fixed_live_session_bytes, 11_336);
     }
 
     #[test]

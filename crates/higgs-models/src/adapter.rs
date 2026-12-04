@@ -182,6 +182,7 @@ enum LoadKind {
     Qwen35Dense,
     Qwen35Moe,
     Qwen3Moe,
+    Qwen4Moe,
     Gemma2,
     Gemma3,
     Gemma4,
@@ -226,6 +227,7 @@ impl BuiltinAdapter {
             | LoadKind::QwenVl => LoaderBoundaryClass::FullArtifact,
             LoadKind::Transformer
             | LoadKind::Qwen3Moe
+            | LoadKind::Qwen4Moe
             | LoadKind::Gemma2
             | LoadKind::Phi3
             | LoadKind::Starcoder2
@@ -329,6 +331,14 @@ static QWEN3_MOE: BuiltinAdapter = BuiltinAdapter {
     notes: "Qwen3 sparse MoE",
     kind: LoadKind::Qwen3Moe,
 };
+static QWEN4_MOE: BuiltinAdapter = BuiltinAdapter {
+    id: "qwen4-moe",
+    family: qwen,
+    version_range: "Qwen 4 MoE",
+    capabilities: caps(false, false, true, false, false),
+    notes: "MLX Qwen4 MoE causal text backbone with indexed and gated delta attention",
+    kind: LoadKind::Qwen4Moe,
+};
 static GEMMA2: BuiltinAdapter = BuiltinAdapter {
     id: "gemma2",
     family: gemma,
@@ -413,12 +423,13 @@ static QWEN_VL: BuiltinAdapter = BuiltinAdapter {
     kind: LoadKind::QwenVl,
 };
 
-static BUILTINS: [&BuiltinAdapter; 16] = [
+static BUILTINS: [&BuiltinAdapter; 17] = [
     &BONSAI_Q1,
     // Qwen-VL must precede the qwen3_5 adapters: a `qwen3_5_vl` wrapper is an
     // exact match for QWEN_VL and for the nested `qwen3_5` backbone, so equal
     // scores are resolved by registry order.
     &QWEN_VL,
+    &QWEN4_MOE,
     &QWEN35_MOE,
     &QWEN35_DENSE,
     &QWEN3_NEXT,
@@ -448,6 +459,7 @@ impl BuiltinAdapter {
             LoadKind::Qwen35Dense => text_alias == "qwen3_5",
             LoadKind::Qwen35Moe => text_alias == "qwen3_5_moe",
             LoadKind::Qwen3Moe => text_alias == "qwen3_moe",
+            LoadKind::Qwen4Moe => model_type == "qwen4_moe",
             LoadKind::Gemma2 => model_type == "gemma2",
             LoadKind::Gemma3 => text_alias == "gemma3",
             LoadKind::Gemma4 => {
@@ -486,6 +498,7 @@ impl BuiltinAdapter {
             | LoadKind::Bonsai
             | LoadKind::Qwen3Next
             | LoadKind::Qwen3Moe
+            | LoadKind::Qwen4Moe
             | LoadKind::Gemma2
             | LoadKind::Phi3
             | LoadKind::Starcoder2
@@ -507,6 +520,11 @@ impl BuiltinAdapter {
     }
 
     fn validate_tolerant(&self, model: &DetectedModel) -> Result<(), ModelError> {
+        if matches!(self.kind, LoadKind::Qwen4Moe) {
+            let config: crate::qwen4::Config = serde_json::from_value(model.raw.clone())?;
+            config.validate()?;
+            return Ok(());
+        }
         if self.has_exact_resolved_config(model) {
             if matches!(self.kind, LoadKind::Transformer) && model.model_type == "nanbeige" {
                 crate::transformer::model_args_from_value(model.resolved_config())?;
@@ -649,6 +667,10 @@ impl ModelAdapter for BuiltinAdapter {
                 .map_err(ModelError::Json)
                 .and_then(|args| crate::qwen3_moe::load_qwen3_moe_model_with_args(dir, args))
                 .map(AnyModel::Qwen3Moe),
+            LoadKind::Qwen4Moe => {
+                let config = serde_json::from_value(model.raw.clone())?;
+                crate::qwen4::load_with_config(dir, config).map(AnyModel::Qwen4)
+            }
             LoadKind::Gemma2 => serde_json::from_value(model.resolved_config().clone())
                 .map_err(ModelError::Json)
                 .and_then(|args| crate::gemma2::load_gemma2_model_with_args(dir, args))
@@ -965,7 +987,8 @@ mod tests {
             .iter()
             .map(|adapter| (adapter.id, adapter.loader_boundary_class()))
             .collect::<Vec<_>>();
-        assert_eq!(inventory.len(), 16);
+        assert_eq!(inventory.len(), 17);
+        assert!(inventory.contains(&("qwen4-moe", LoaderBoundaryClass::StandardStream)));
         assert!(inventory.contains(&("qwen3-next", LoaderBoundaryClass::QwenSpecial)));
         assert!(inventory.contains(&("qwen3.5-moe", LoaderBoundaryClass::QwenSpecial)));
         assert!(inventory.contains(&("qwen_vl", LoaderBoundaryClass::FullArtifact)));

@@ -1,3 +1,5 @@
+mod qwen4;
+
 use std::borrow::Cow;
 
 use minijinja::value::Kwargs;
@@ -51,6 +53,7 @@ pub struct ChatTemplateRenderer {
     forces_thinking: bool,
     /// Escapes special-token literals in content; see [`SpecialLiterals`].
     literals: Option<SpecialLiterals>,
+    qwen4: Option<qwen4::Qwen4Codec>,
 }
 
 impl ChatTemplateRenderer {
@@ -80,6 +83,7 @@ impl ChatTemplateRenderer {
             supports_thinking,
             forces_thinking: false,
             literals: None,
+            qwen4: None,
         };
         let probe = [ChatMessage {
             role: "user".to_owned(),
@@ -109,6 +113,9 @@ impl ChatTemplateRenderer {
         tokenizer: &tokenizers::Tokenizer,
         rendered: &str,
     ) -> Result<Vec<u32>, EngineError> {
+        if let Some(codec) = &self.qwen4 {
+            return codec.encode(tokenizer, rendered);
+        }
         match &self.literals {
             Some(literals) => literals.encode(tokenizer, rendered),
             None => tokenizer
@@ -124,6 +131,9 @@ impl ChatTemplateRenderer {
         tokenizer: &tokenizers::Tokenizer,
         ids: &[u32],
     ) -> Result<String, EngineError> {
+        if let Some(codec) = &self.qwen4 {
+            return codec.decode(tokenizer, ids);
+        }
         match &self.literals {
             Some(literals) => literals.decode(tokenizer, ids),
             None => tokenizer
@@ -185,11 +195,13 @@ impl ChatTemplateRenderer {
                 .unwrap_or_default()
         };
 
-        let set_tokens = |renderer: &mut Self| {
+        let set_tokens = |renderer: &mut Self| -> Result<(), EngineError> {
+            renderer.qwen4 = qwen4::Qwen4Codec::from_dir(model_dir)?;
             if let Some(ref cfg) = config {
                 renderer.bos_token = extract_token(cfg, "bos_token");
                 renderer.eos_token = extract_token(cfg, "eos_token");
             }
+            Ok(())
         };
 
         // Prefer standalone chat_template.jinja
@@ -198,7 +210,7 @@ impl ChatTemplateRenderer {
             let template = std::fs::read_to_string(&jinja_path)
                 .map_err(|e| EngineError::Template(format!("Failed to read template: {e}")))?;
             let mut renderer = Self::new(&template)?;
-            set_tokens(&mut renderer);
+            set_tokens(&mut renderer)?;
             return Ok(Some(renderer));
         }
 
@@ -208,7 +220,7 @@ impl ChatTemplateRenderer {
                 // String template
                 if let Some(template) = ct.as_str() {
                     let mut renderer = Self::new(template)?;
-                    set_tokens(&mut renderer);
+                    set_tokens(&mut renderer)?;
                     return Ok(Some(renderer));
                 }
                 // Array of {name, template} objects -- use "default" or first entry
@@ -221,7 +233,7 @@ impl ChatTemplateRenderer {
                         .and_then(|v| v.as_str());
                     if let Some(template) = found {
                         let mut renderer = Self::new(template)?;
-                        set_tokens(&mut renderer);
+                        set_tokens(&mut renderer)?;
                         return Ok(Some(renderer));
                     }
                 }
@@ -250,6 +262,15 @@ impl ChatTemplateRenderer {
         add_generation_prompt: bool,
         enable_thinking: bool,
     ) -> Result<String, EngineError> {
+        if self.qwen4.is_some() {
+            return self.apply_qwen4_with_options(
+                messages,
+                tools,
+                add_generation_prompt,
+                if enable_thinking { "high" } else { "off" },
+                true,
+            );
+        }
         let tmpl = self
             .env
             .get_template("chat")
@@ -281,6 +302,36 @@ impl ChatTemplateRenderer {
             },
         );
 
+        tmpl.render(context)
+            .map_err(|e| EngineError::Template(e.to_string()))
+    }
+
+    /// Render Qwen4's explicit model controls. The HTTP engines use the existing
+    /// boolean thinking switch (high/off); direct callers may also select low
+    /// or xhigh. Encode the result with [`Self::encode_prompt`].
+    pub fn apply_qwen4_with_options(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[serde_json::Value]>,
+        add_generation_prompt: bool,
+        reasoning_effort: &str,
+        preserve_thinking: bool,
+    ) -> Result<String, EngineError> {
+        if self.qwen4.is_none() || !matches!(reasoning_effort, "off" | "low" | "high" | "xhigh") {
+            return Err(EngineError::Template(
+                "expected a Qwen4 template and a supported reasoning effort".into(),
+            ));
+        }
+        let tmpl = self
+            .env
+            .get_template("chat")
+            .map_err(|e| EngineError::Template(e.to_string()))?;
+        let context = minijinja::context! {
+            messages => qwen4::messages(messages), tools => tools.map(qwen4::json_values),
+            add_generation_prompt => add_generation_prompt,
+            reasoning_effort => reasoning_effort, preserve_thinking => preserve_thinking,
+            bos_token => &self.bos_token, eos_token => &self.eos_token,
+        };
         tmpl.render(context)
             .map_err(|e| EngineError::Template(e.to_string()))
     }

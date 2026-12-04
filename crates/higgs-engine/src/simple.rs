@@ -563,6 +563,7 @@ fn any_model_variant_name(model: &AnyModel) -> &'static str {
         AnyModel::BonsaiQ1(_) => "BonsaiQ1",
         AnyModel::Lfm2Moe(_) => "Lfm2Moe",
         AnyModel::Lfm3(_) => "Lfm3",
+        AnyModel::Qwen4(_) => "Qwen4",
         AnyModel::Inkling2(_) => "Inkling2",
     }
 }
@@ -3957,7 +3958,8 @@ impl SimpleEngine {
             "Proved request-specific generation prompt suffixes for prefix cache"
         );
 
-        let experimental_paged_kv = experimental_paged_kv_enabled();
+        let experimental_paged_kv =
+            experimental_paged_kv_enabled() && !matches!(&model, AnyModel::Qwen4(_));
         if experimental_paged_kv {
             tracing::info!(
                 model_name = %model_name,
@@ -4089,7 +4091,7 @@ impl SimpleEngine {
 
         // DFlash speculative decoding: load the drafter from the explicit path
         // or HIGGS_DFLASH_PATH. Inkling2 uses the native sidecar above instead.
-        let dflash = if is_inkling2_target {
+        let dflash = if is_inkling2_target || matches!(&model, AnyModel::Qwen4(_)) {
             None
         } else if let Some(dp) = draft_path {
             if let Some(optional_estimate) =
@@ -4344,6 +4346,8 @@ impl SimpleEngine {
         // definite rejection leaves the previous process setting untouched.
         set_wired_limit_to_max(raise_wired_limit);
 
+        // The disk format stores KV and GDN, but omits Qwen4 PLE and indexer state.
+        let disk_cache_config = disk_cache_config.filter(|_| !matches!(&model, AnyModel::Qwen4(_)));
         let mut prefix_cache = disk_cache_config
             .map_or_else(
                 || DiskPrefixCache::memory_only(DEFAULT_PREFIX_CACHE_SIZE, DEFAULT_BLOCK_SIZE),
@@ -5928,6 +5932,10 @@ impl SimpleEngine {
         let stripped = if prepared.stored_clone.is_some() {
             let resident = usize::try_from(cache_to_store.resident_len()).unwrap_or(0);
             prompt_tokens.get(..resident).unwrap_or(prompt_tokens)
+        } else if matches!(cache_to_store, AnyCache::Qwen4(_)) {
+            // A live Qwen4 state includes every input token. Only the snapshot
+            // taken before the generation suffix can be keyed at the body.
+            prompt_tokens
         } else {
             exact_generation_body(prompt_tokens, generation_suffix).unwrap_or(prompt_tokens)
         };
@@ -6158,7 +6166,10 @@ impl SimpleEngine {
             // prefix cache restores this checkpoint and the normal prefill
             // path replays the remaining tail. A short body has no checkpoint
             // and therefore remains on the existing non-stored hybrid path.
-            let split_at = if store_prefix_cache && is_hybrid {
+            let split_at = if store_prefix_cache && matches!(prepared.cache, AnyCache::Qwen4(_)) {
+                exact_generation_body(&prepared.actual_prompt_tokens, generation_suffix)
+                    .map_or(0, <[u32]>::len)
+            } else if store_prefix_cache && is_hybrid {
                 exact_generation_body(&prepared.actual_prompt_tokens, generation_suffix)
                     .map_or(0, |body| hybrid_checkpoint_boundary(body.len()))
             } else {
@@ -10697,6 +10708,7 @@ impl SimpleEngine {
         // holding image embeddings, and draft logits are meaningless there.
         #[allow(clippy::float_cmp)]
         if prompt_lookup_enabled()
+            && !matches!(&*prepared.model, AnyModel::Qwen4(_))
             && speculation_route == SpeculationRoute::MtpFamily
             && prepared.image_batch.is_none()
             && constraint.is_none()

@@ -80,6 +80,7 @@ pub fn is_supported(model_type: &str) -> bool {
             | "llama"
             | "mistral"
             | "qwen3_next"
+            | "qwen4_moe"
             | "qwen3_moe"
             | "qwen3_5"
             | "qwen3_5_moe"
@@ -126,6 +127,15 @@ mod tests {
     #[test]
     fn is_supported_qwen2() {
         assert!(is_supported("qwen2"));
+    }
+
+    #[test]
+    fn qwen4_text_export_is_recognized() {
+        let dir = write_config(
+            r#"{"model_type":"qwen4_moe","vision_config":{},"architectures":["Qwen4MoeForConditionalGeneration"]}"#,
+        );
+        assert_eq!(detect_model_type(dir.path()).unwrap(), "qwen4_moe");
+        assert!(is_supported("qwen4_moe"));
     }
 
     #[test]

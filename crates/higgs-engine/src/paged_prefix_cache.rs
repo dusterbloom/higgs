@@ -1782,7 +1782,9 @@ impl PagedPrefixCache {
             shared_blocks,
         ) {
             Ok(prepared) => prepared,
-            Err(error) if prefix_tokens.len() >= block_size => {
+            Err(error)
+                if matches!(cache, AnyCache::Qwen4(_)) || prefix_tokens.len() >= block_size =>
+            {
                 // A pageable prefix fails when owning the block copies fails,
                 // i.e. under memory pressure. A shallow clone would keep the
                 // live prefill buffers alive outside the byte ledger.
@@ -2283,6 +2285,7 @@ fn is_turboquant(cache: &AnyCache) -> bool {
         AnyCache::Hybrid(layers) => layers
             .iter()
             .any(|l| matches!(l, Some(LayerCache::KV(c)) if c.kv_cache_config().is_turboquant())),
+        AnyCache::Qwen4(_) => false,
         AnyCache::Inkling(_) => false,
     }
 }
@@ -2298,6 +2301,7 @@ fn kv_offset(cache: &AnyCache) -> Option<i32> {
             Some(LayerCache::KV(c)) => Some(KeyValueCache::offset(c)),
             _ => None,
         }),
+        AnyCache::Qwen4(cache) => Some(cache.offset()),
         AnyCache::Inkling(layers) => layers
             .iter()
             .flatten()
@@ -2501,6 +2505,20 @@ fn slice_into_blocks(
         AnyCache::KV(kv_layers) => kv_layers,
         AnyCache::Hybrid(layers) => {
             return slice_hybrid_into_blocks(cache, layers, block_size, max_tokens, shared_blocks);
+        }
+        AnyCache::Qwen4(state) => {
+            // A Qwen4 snapshot is an exact endpoint. Its recurrent state and
+            // PLE input history cannot be truncated to a block boundary.
+            if usize::try_from(state.offset()).ok() != Some(max_tokens) {
+                return Err(Exception::custom("Qwen4 prefix and cache lengths differ"));
+            }
+            cache.eval()?;
+            return Ok(PreparedStore {
+                blocks: None,
+                context: None,
+                total_tokens: max_tokens,
+                endpoint: CachedData::Cloned(cache.clone()),
+            });
         }
         AnyCache::Inkling(_) => {
             return Err(Exception::custom(
@@ -3279,6 +3297,7 @@ mod tests {
         match cache {
             AnyCache::KV(v) => v.len(),
             AnyCache::Hybrid(v) => v.len(),
+            AnyCache::Qwen4(cache) => cache.layer_count(),
             AnyCache::Inkling(v) => v.len(),
         }
     }
@@ -3296,6 +3315,7 @@ mod tests {
                     _ => None,
                 })
                 .unwrap_or(0),
+            AnyCache::Qwen4(cache) => cache.offset(),
             AnyCache::Inkling(layers) => layers.iter().flatten().next().map_or(0, |c| c.offset()),
         }
     }
@@ -3495,7 +3515,7 @@ mod tests {
                     assert_eq!(kv.values().unwrap().shape(), &[1, 2, 96, 8]);
                 }
             }
-            AnyCache::Hybrid(_) | AnyCache::Inkling(_) => panic!("Expected KV cache"),
+            _ => panic!("Expected KV cache"),
         }
     }
 
@@ -3531,7 +3551,7 @@ mod tests {
                     }
                 }
             }
-            AnyCache::KV(_) | AnyCache::Inkling(_) => panic!("Expected Hybrid cache"),
+            _ => panic!("Expected Hybrid cache"),
         }
     }
 
@@ -4021,7 +4041,7 @@ mod tests {
     fn cache_keys(cache: &AnyCache, layer: usize) -> Array {
         match cache {
             AnyCache::KV(layers) => layers[layer].as_ref().unwrap().keys().unwrap().clone(),
-            AnyCache::Hybrid(_) | AnyCache::Inkling(_) => panic!("expected KV"),
+            _ => panic!("expected KV"),
         }
     }
 

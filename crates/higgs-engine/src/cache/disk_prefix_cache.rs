@@ -914,7 +914,7 @@ mod tests {
                 assert_eq!(KeyValueCache::offset(kv), 64);
                 assert_eq!(kv.keys().unwrap().shape(), &[1, 2, 64, 4]);
             }
-            AnyCache::Hybrid(_) | AnyCache::Inkling(_) => panic!("expected KV cache"),
+            _ => panic!("expected KV cache"),
         }
     }
 

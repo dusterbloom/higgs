@@ -1968,14 +1968,6 @@ fn gdn_state_dtype() -> Dtype {
     })
 }
 
-fn gdn_state_mlx_dtype() -> mlx_sys::mlx_dtype {
-    match gdn_state_dtype() {
-        Dtype::Float16 => mlx_sys::mlx_dtype__MLX_FLOAT16,
-        Dtype::Bfloat16 => mlx_sys::mlx_dtype__MLX_BFLOAT16,
-        _ => mlx_sys::mlx_dtype__MLX_FLOAT32,
-    }
-}
-
 /// Whether the ternary no-bias qmv kernel is used for prism-pack decode
 /// (bits=2 affine, hadamard-rotated, `bias == -scale`). Default on; the
 /// select-based kernel reads fewer bytes than stock and measured 1.3-1.8x
@@ -2716,7 +2708,11 @@ fn configure_gated_delta_kernel(
         mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_int(
             config,
             c"StateStoch".as_ptr(),
-            gdn_state_stochastic(),
+            if state_dtype == mlx_sys::mlx_dtype__MLX_FLOAT32 {
+                0
+            } else {
+                gdn_state_stochastic()
+            },
         );
         mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_int(
             config,
@@ -2910,7 +2906,7 @@ fn clover_gdn_prefill_rows8(
 }
 
 /// Fused `GatedDeltaNet` kernel: computes g, beta, AND the full recurrence in one dispatch.
-#[allow(unsafe_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn gated_delta_kernel_ffi(
     q: &Array,
     k: &Array,
@@ -2927,10 +2923,27 @@ fn gated_delta_kernel_ffi(
     num_v_heads: i32,
     head_v_dim: i32,
 ) -> Result<(Array, Array), Exception> {
+    gated_delta_forward(
+        [q, k, v, a_log, a, dt_bias, b, state_in],
+        [batch, seq_len, num_k_heads, head_k_dim, num_v_heads, head_v_dim],
+        gdn_state_dtype(),
+    )
+}
+
+/// Reuse the fused recurrence with the state precision required by the caller.
+/// Qwen4 uses FP32 even when Qwen3's optional compact-state mode is enabled.
+#[allow(unsafe_code)]
+pub(crate) fn gated_delta_forward(
+    inputs: [&Array; 8],
+    geometry: [i32; 6],
+    expected_state_dtype: Dtype,
+) -> Result<(Array, Array), Exception> {
+    let [q, k, v, a_log, a, dt_bias, b, state_in] = inputs;
+    let [batch, seq_len, num_k_heads, head_k_dim, num_v_heads, head_v_dim] = geometry;
     validate_gdn_kernel_state(
         "gated_delta_kernel",
         state_in,
-        gdn_state_dtype(),
+        expected_state_dtype,
         batch,
         seq_len,
         num_k_heads,
@@ -2955,7 +2968,7 @@ fn gated_delta_kernel_ffi(
     let cached = GATED_DELTA_KERNEL.get_or_init(|| CachedMetalKernel(create_gated_delta_kernel()));
     let (config, config_is_cached) = gated_delta_kernel_config(
         in_dtype,
-        gdn_state_mlx_dtype(),
+        unsafe { mlx_sys::mlx_array_dtype(state_in.as_ptr()) },
         batch,
         seq_len,
         num_k_heads,

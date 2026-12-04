@@ -318,6 +318,49 @@ fn supported_adapter_ids_are_unique() {
 }
 
 #[test]
+fn qwen4_moe_is_an_exact_text_adapter_and_loads_the_detected_config() {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4/mini-mlx");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("config.json")).unwrap()).unwrap();
+    raw["architectures"] = serde_json::json!(["Qwen4MoeForConditionalGeneration"]);
+    raw["vision_config"] = serde_json::json!({});
+    let dir = write_config(&raw);
+    let detected = adapter::detect(dir.path()).unwrap();
+    assert_eq!(detected.model_type, "qwen4_moe_text");
+    assert_eq!(detected.wrapper_model_type.as_deref(), Some("qwen4_moe"));
+    let selected = adapter::resolve(&detected).unwrap();
+    let info = selected.describe();
+    assert_eq!(info.id, "qwen4-moe");
+    assert_eq!(info.family, ModelFamily::Qwen);
+    assert_eq!(detected.version, Some(ModelVersion { major: 4, minor: 0 }));
+    assert_eq!(
+        info.capabilities,
+        adapter::Capabilities {
+            moe: true,
+            ..Default::default()
+        }
+    );
+    assert!(!adapter::is_untested_version(selected, &detected));
+    assert!(adapter::supported().contains(&info));
+
+    std::fs::remove_file(dir.path().join("config.json")).unwrap();
+    std::fs::copy(
+        fixture.join("model.safetensors"),
+        dir.path().join("model.safetensors"),
+    )
+    .unwrap();
+    assert!(matches!(
+        selected.load(&detected, false).unwrap(),
+        higgs_models::AnyModel::Qwen4(_)
+    ));
+
+    raw["text_config"]["model_type"] = serde_json::json!("unrecognized_qwen4_variant");
+    let incompatible = write_config(&raw);
+    assert!(adapter::resolve(&adapter::detect(incompatible.path()).unwrap()).is_err());
+}
+
+#[test]
 fn adapter_load_uses_the_already_parsed_config() {
     let dir = write_config(&serde_json::json!({
         "model_type": "qwen3",

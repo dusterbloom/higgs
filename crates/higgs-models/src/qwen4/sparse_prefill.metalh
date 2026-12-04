@@ -1,0 +1,141 @@
+// Copyright © 2026 Apple Inc.
+//
+// MIT License
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+//
+// Derived from MLX-LM's `kernels/sparse_attention.py` at pinned revision
+// 7b35ab57159442082a64f0a8282ea61b4940cd17.  This preserves upstream's
+// `_HEADER` and `_SIMDGROUP_MATRIX` variant, adding only split-cache lookup.
+
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+#define SMLA_UNROLL _Pragma("clang loop unroll(full)")
+#define SMLA_CONST static constant constexpr const
+// Pinned MLX-LM simdgroup_matrix Variant(qk_unroll=2, pv_unroll=1).
+#define QK_UNROLL _Pragma("clang loop unroll_count(2)")
+#define PV_UNROLL _Pragma("clang loop unroll_count(1)")
+
+template <typename F>
+METAL_FUNC short2 smla_coord(ushort lane) {
+  const short qid = lane >> 2;
+  const short fm = (qid & 4) | ((lane >> 1) & 3);
+  const short fn = ((qid & 2) | (lane & 1)) * F::kCols;
+  return short2{fn, fm};
+}
+
+template <typename F, short COLS>
+struct SmlaTile {
+  SMLA_CONST short kM = 16 / F::kSize;
+  SMLA_CONST short kN = COLS / F::kSize;
+  SMLA_CONST short kCols = COLS / 4;
+  typename F::template frag<float> f[kM][kN];
+
+  METAL_FUNC thread float& at(short r, short c) {
+    thread float* v = reinterpret_cast<thread float*>(&f[r / F::kRows][c / F::kCols]);
+    return v[(r % F::kRows) * F::kCols + c % F::kCols];
+  }
+  METAL_FUNC static short col(short c, short fn) {
+    return (c / F::kCols) * F::kSize + fn + c % F::kCols;
+  }
+};
+
+template <typename F, typename T>
+METAL_FUNC void smla_score_step(
+    thread SmlaTile<F, 32>& s,
+    const thread metal::array<const device T*, 2>& q,
+    const thread metal::array<const device T*, F::kKeys>& k,
+    int c) {
+  vec<T, F::kQVals> qv[2];
+  vec<T, F::kKVals> kv[F::kKeys];
+  SMLA_UNROLL for (short i = 0; i < 2; i++) {
+    SMLA_UNROLL for (short j = 0; j < F::kQVals; j++) qv[i][j] = q[i][c + j];
+  }
+  SMLA_UNROLL for (short n = 0; n < F::kKeys; n++) {
+    SMLA_UNROLL for (short j = 0; j < F::kKVals; j++) kv[n][j] = k[n][c + j];
+  }
+  F::score(s, qv, kv);
+}
+
+// Upstream simdgroup_matrix implementation: 8x8x8 products on Apple GPUs.
+struct SmlaFrag {
+  SMLA_CONST short kSize = 8;
+  SMLA_CONST short kRows = 1;
+  SMLA_CONST short kCols = 2;
+  template <typename U> using frag = vec<U, kRows * kCols>;
+  SMLA_CONST short kStep = 8;
+  SMLA_CONST short kKeys = 8;
+  SMLA_CONST short kQVals = 2;
+  SMLA_CONST short kKVals = 1;
+  METAL_FUNC static short key(short n, short fn, short fm) {
+    return SmlaTile<SmlaFrag, 32>::col(n, fn);
+  }
+  METAL_FUNC static short q_offset(short fn) { return fn; }
+  METAL_FUNC static short k_offset(short fn, short fm) { return fm; }
+  METAL_FUNC static short out_col(short c, short fn) {
+    return SmlaTile<SmlaFrag, 32>::col(c, fn);
+  }
+  METAL_FUNC static void mma(
+      thread frag<float>& c,
+      const thread frag<float>& a,
+      const thread frag<float>& b) {
+    simdgroup_matrix<float, 8, 8> ma, mb, mc;
+    reinterpret_cast<thread frag<float>&>(ma.thread_elements()) = a;
+    reinterpret_cast<thread frag<float>&>(mb.thread_elements()) = b;
+    reinterpret_cast<thread frag<float>&>(mc.thread_elements()) = c;
+    simdgroup_multiply_accumulate(mc, ma, mb, mc);
+    c = reinterpret_cast<thread frag<float>&>(mc.thread_elements());
+  }
+  template <typename T>
+  METAL_FUNC static void score(
+      thread SmlaTile<SmlaFrag, 32>& s,
+      const thread vec<T, 2> (&q)[2],
+      const thread vec<T, 1> (&k)[8]) {
+    frag<float> a[2], b[4];
+    SMLA_UNROLL for (short i = 0; i < 2; i++) a[i] = frag<float>(q[i]);
+    SMLA_UNROLL for (short n = 0; n < 4; n++) {
+      b[n] = frag<float>(float(k[2 * n][0]), float(k[2 * n + 1][0]));
+    }
+    SMLA_UNROLL for (short i = 0; i < 2; i++) {
+      SMLA_UNROLL for (short n = 0; n < 4; n++) mma(s.f[i][n], a[i], b[n]);
+    }
+  }
+  template <typename T, short N>
+  METAL_FUNC static void accumulate(
+      thread frag<float> (&o)[2][N], short n0,
+      const thread frag<float> (&p)[2], const thread frag<T> (&v)[4]) {
+    SMLA_UNROLL for (short n = 0; n < 4; n++) {
+      const frag<float> b = frag<float>(v[n]);
+      SMLA_UNROLL for (short i = 0; i < 2; i++) mma(o[i][n0 + n], p[i], b);
+    }
+  }
+};
+
+template <typename T, int ROW_WIDTH>
+METAL_FUNC const device T* q4_sparse_row(
+    const device T* prefix, const device T* tail,
+    int prefix_n, int tail_n, int head, int r) {
+  const int safe = uint(r) < uint(prefix_n + tail_n) ? r : 0;
+  return safe < prefix_n
+      ? prefix + (long(head) * prefix_n + safe) * ROW_WIDTH
+      : tail + (long(head) * tail_n + safe - prefix_n) * ROW_WIDTH;
+}

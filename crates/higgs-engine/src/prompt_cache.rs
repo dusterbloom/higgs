@@ -489,6 +489,7 @@ mod tests {
         match cache {
             AnyCache::KV(v) => v.len(),
             AnyCache::Hybrid(v) => v.len(),
+            AnyCache::Qwen4(cache) => cache.layer_count(),
             AnyCache::Inkling(v) => v.len(),
         }
     }

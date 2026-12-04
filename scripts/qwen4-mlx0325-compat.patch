@@ -1,0 +1,433 @@
+diff --git a/crates/higgs/Cargo.toml crates/higgs/Cargo.toml
+index 8ff1bb09e..5fcb7f673 100644
+--- a/crates/higgs/Cargo.toml
++++ crates/higgs/Cargo.toml
+@@ -14,6 +14,9 @@ workspace = true
+ higgs-engine.workspace = true
+ higgs-models.workspace = true
+ mlx-rs.workspace = true
++# Direct dependency so this crate's build script receives mlx-sys's
++# DEP_MLX_METALLIB metadata for the exact backend built into the server.
++mlx-sys.workspace = true
+ axum.workspace = true
+ tokio.workspace = true
+ tokio-stream.workspace = true
+diff --git a/crates/higgs/build.rs crates/higgs/build.rs
+index 6d9418b52..9d11e9e0f 100644
+--- a/crates/higgs/build.rs
++++ crates/higgs/build.rs
+@@ -13,68 +13,44 @@ fn main() {
+     }
+ }
+ 
+-/// Search the mlx-sys build output for mlx.metallib and copy it next to the binary.
+-/// MLX's runtime uses dladdr to look for mlx.metallib next to the executable.
++/// Copy the freshly built mlx.metallib next to the executable.
++///
++/// MLX's Metal backend loads `mlx.metallib` colocated with the binary. The
++/// source path arrives via mlx-sys's `links = "mlx"` metadata channel, which
++/// prevents a stale library from a different backend revision being selected.
+ fn copy_metallib() -> Result<(), &'static str> {
++    let Some(src) = env::var_os("DEP_MLX_METALLIB").map(PathBuf::from) else {
++        return Err("mlx-sys did not export DEP_MLX_METALLIB (non-Metal build?)");
++    };
+     let Some(out_dir) = env::var("OUT_DIR").map(PathBuf::from).ok() else {
+         return Err("OUT_DIR not set");
+     };
+-
+-    // OUT_DIR is target/<profile>/build/<crate>-<hash>/out
+-    // Walk up to target/<profile>/build/ to search mlx-sys-*/out/
+-    let Some(build_dir) = out_dir.ancestors().nth(2) else {
+-        return Err("could not derive build dir from OUT_DIR");
+-    };
+-
+-    let Ok(entries) = fs::read_dir(build_dir) else {
+-        return Err("could not read build dir");
+-    };
+-
+-    // Collect candidates and pick the most recently modified, since read_dir
+-    // iteration order is unspecified and stale build dirs may linger.
+-    let mut candidates: Vec<PathBuf> = entries
+-        .flatten()
+-        .filter_map(|entry| {
+-            let is_mlx_sys = entry
+-                .file_name()
+-                .to_str()
+-                .is_some_and(|s| s.starts_with("mlx-sys-"));
+-            if !is_mlx_sys {
+-                return None;
+-            }
+-            let build_dir = entry.path().join("out/build");
+-            [
+-                build_dir.join("lib/mlx.metallib"),
+-                build_dir.join("_deps/mlx-build/mlx/backend/metal/kernels/mlx.metallib"),
+-            ]
+-            .into_iter()
+-            .find(|metallib| metallib.exists())
+-        })
+-        .collect();
+-
+-    candidates.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+-    let Some(metallib) = candidates.pop() else {
+-        return Err("mlx.metallib not found in mlx-sys build output");
+-    };
+-
+-    // NOTE: don't emit `cargo:rerun-if-changed` for this specific metallib path.
+-    // When mlx-sys rebuilds in a new build directory (different hash), the old
+-    // path wouldn't change, so cargo wouldn't re-run this script, leaving a
+-    // stale metallib that can cause silent Metal failures.
+-
+-    // Copy to target profile dir (e.g. target/release/) so the binary finds it via dladdr
+     let Some(profile_dir) = out_dir.ancestors().nth(3) else {
+         return Err("could not derive target profile dir from OUT_DIR");
+     };
+     let dst = profile_dir.join("mlx.metallib");
+-    if let Err(err) = fs::copy(&metallib, &dst) {
++    if same_file(&src, &dst) {
++        return Ok(());
++    }
++    fs::copy(&src, &dst).map_err(|err| {
+         println!(
+             "cargo:warning=failed to copy {} to {}: {}",
+-            metallib.display(),
++            src.display(),
+             dst.display(),
+             err
+         );
+-        return Err("copy failed (see warning above)");
+-    }
++        "copy failed (see warning above)"
++    })?;
++    println!("cargo:warning=Copied {} to {}", src.display(), dst.display());
+     Ok(())
+ }
++
++fn same_file(a: &PathBuf, b: &PathBuf) -> bool {
++    match (fs::metadata(a), fs::metadata(b)) {
++        (Ok(ma), Ok(mb)) => {
++            ma.len() == mb.len()
++                && fs::read(a).is_ok_and(|ca| fs::read(b).is_ok_and(|cb| ca == cb))
++        }
++        _ => false,
++    }
++}
+diff --git a/crates/higgs-engine/src/batch_engine.rs crates/higgs-engine/src/batch_engine.rs
+index 18bb53a32..57e5b49f0 100644
+--- a/crates/higgs-engine/src/batch_engine.rs
++++ crates/higgs-engine/src/batch_engine.rs
+@@ -894,7 +894,7 @@ fn worker_loop(
+         let _mlx_gate = higgs_models::mlx_exec::acquire();
+ 
+         if use_batched {
+-            if let Err(e) = with_new_default_stream(Stream::new(), || {
++            if let Err(e) = with_new_default_stream(Stream::new_thread_unsafe(), || {
+                 run_batched_decode_round(
+                     &mut model,
+                     &mut active,
+@@ -918,7 +918,7 @@ fn worker_loop(
+                 }
+             }
+         } else {
+-            with_new_default_stream(Stream::new(), || {
++            with_new_default_stream(Stream::new_thread_unsafe(), || {
+                 run_pipelined_decode_round(
+                     &mut model,
+                     &mut active,
+@@ -1318,7 +1318,7 @@ fn advance_prefill(
+         .min(prefill.tokens.len());
+     let is_complete = end == prefill.tokens.len();
+ 
+-    with_new_default_stream(Stream::new(), || {
++    with_new_default_stream(Stream::new_thread_unsafe(), || {
+         if let Some(batch) = &prefill.image_batch {
+             // Single-pass multimodal prefill: image features are merged into
+             // the embedding sequence and cannot span chunk boundaries, so the
+diff --git a/crates/higgs-engine/src/simple.rs crates/higgs-engine/src/simple.rs
+index e9569a5bb..498e2a243 100644
+--- a/crates/higgs-engine/src/simple.rs
++++ crates/higgs-engine/src/simple.rs
+@@ -9643,7 +9643,7 @@ impl SimpleEngine {
+             return Err(EngineError::Generation("Input is empty".to_owned()));
+         }
+ 
+-        with_new_default_stream(Stream::new(), || {
++        with_new_default_stream(Stream::new_thread_unsafe(), || {
+             let input = Array::from(token_ids).index(NewAxis);
+             let mut model = self
+                 .model
+@@ -9900,7 +9900,7 @@ impl SimpleEngine {
+ 
+         // Set a task-local default stream so every MLX operation reuses it
+         // instead of creating a new Stream (5 FFI calls) per operation.
+-        with_new_default_stream(Stream::new(), || {
++        with_new_default_stream(Stream::new_thread_unsafe(), || {
+             self.generate_inner(
+                 resolved_tokens.as_ref(),
+                 max_tokens,
+@@ -13992,7 +13992,7 @@ impl SimpleEngine {
+             return Ok(());
+         }
+ 
+-        with_new_default_stream(Stream::new(), || {
++        with_new_default_stream(Stream::new_thread_unsafe(), || {
+             self.generate_streaming_inner(
+                 resolved_tokens.as_ref(),
+                 max_tokens,
+diff --git a/crates/higgs-models/src/metal_kernel.rs crates/higgs-models/src/metal_kernel.rs
+index 11db17709..c4997a752 100644
+--- a/crates/higgs-models/src/metal_kernel.rs
++++ crates/higgs-models/src/metal_kernel.rs
+@@ -19,7 +19,7 @@
+ //! Checkpoints whose affine metadata is symmetric use an empty bias sentinel;
+ //! their kernels derive `bias = -scale / 2` and never read a bias buffer.
+ 
+-use std::ffi::{CStr, CString, c_char, c_void};
++use std::ffi::{CStr, CString, c_char};
+ use std::sync::OnceLock;
+ 
+ use mlx_rs::{Array, Dtype, Stream, error::Exception};
+@@ -27,37 +27,16 @@ use mlx_rs::{Array, Dtype, Stream, error::Exception};
+ use crate::eschamoe::EschaSpec;
+ 
+ // ---------------------------------------------------------------------------
+-// FFI error capture (per-thread, mirrors qwen3_next).
++// FFI error capture. MLX exposes one process-global handler, so use mlx-rs's
++// single owner instead of registering a competing module-local handler.
+ // ---------------------------------------------------------------------------
+ 
+-thread_local! {
+-    static FFI_LAST_ERROR: std::cell::RefCell<Option<String>> =
+-        const { std::cell::RefCell::new(None) };
+-}
+-
+-/// Error handler registered once with MLX to capture error messages on the
+-/// calling thread.
+-#[allow(unsafe_code)]
+-unsafe extern "C" fn ffi_error_handler(msg: *const c_char, _data: *mut c_void) {
+-    let s = unsafe { CStr::from_ptr(msg) }
+-        .to_string_lossy()
+-        .into_owned();
+-    FFI_LAST_ERROR.with(|cell| *cell.borrow_mut() = Some(s));
+-}
+-
+ fn ensure_ffi_error_handler() {
+-    static REGISTERED: OnceLock<()> = OnceLock::new();
+-    REGISTERED.get_or_init(|| {
+-        #[allow(unsafe_code)]
+-        unsafe {
+-            mlx_sys::mlx_set_error_handler(Some(ffi_error_handler), std::ptr::null_mut(), None);
+-        }
+-    });
++    mlx_rs::error::init_error_handler();
+ }
+ 
+ fn take_last_error() -> String {
+-    FFI_LAST_ERROR
+-        .with(|cell| cell.borrow_mut().take())
++    mlx_rs::error::take_last_error_message()
+         .unwrap_or_else(|| "(no MLX error message captured)".to_owned())
+ }
+ 
+diff --git a/crates/higgs-models/src/qwen3_next.rs crates/higgs-models/src/qwen3_next.rs
+index 77f68a1e8..a444e9ab9 100644
+--- a/crates/higgs-models/src/qwen3_next.rs
++++ crates/higgs-models/src/qwen3_next.rs
+@@ -15,7 +15,7 @@
+ use std::cell::RefCell;
+ use std::borrow::Cow;
+ use std::collections::{BTreeMap, BTreeSet, HashMap};
+-use std::ffi::{CStr, CString, c_char, c_void};
++use std::ffi::{CString, c_char};
+ use std::path::Path;
+ use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicBool, Ordering};
+@@ -43,32 +43,9 @@ use crate::utils::apple_cpu_brand;
+ // FFI error capture for gather_qmm
+ // ---------------------------------------------------------------------------
+ 
+-// Per-thread FFI error capture avoids cross-contamination between threads.
+-thread_local! {
+-    static FFI_LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+-}
+-
+-/// Error handler registered once with MLX to capture error messages.
+-/// Runs on the calling thread, so thread-local storage is safe here.
+-#[allow(unsafe_code)]
+-unsafe extern "C" fn ffi_error_handler(msg: *const c_char, _data: *mut c_void) {
+-    let s = unsafe { CStr::from_ptr(msg) }
+-        .to_string_lossy()
+-        .into_owned();
+-    FFI_LAST_ERROR.with(|cell| {
+-        *cell.borrow_mut() = Some(s);
+-    });
+-}
+-
+-/// Register our FFI error handler exactly once.
++/// Ensure mlx-rs's single process-global error handler is installed.
+ fn ensure_ffi_error_handler() {
+-    static REGISTERED: OnceLock<()> = OnceLock::new();
+-    REGISTERED.get_or_init(|| {
+-        #[allow(unsafe_code)]
+-        unsafe {
+-            mlx_sys::mlx_set_error_handler(Some(ffi_error_handler), std::ptr::null_mut(), None);
+-        }
+-    });
++    mlx_rs::error::init_error_handler();
+ }
+ 
+ /// Wrapper for the cached `GatedDeltaNet` Metal kernel object.
+@@ -2212,9 +2189,7 @@ pub(crate) fn gather_qmm(
+     if status != 0 {
+         // Free the uninitialized result array
+         unsafe { mlx_sys::mlx_array_free(result) };
+-        let mlx_msg = FFI_LAST_ERROR
+-            .with(|cell| cell.borrow_mut().take())
+-            .unwrap_or_default();
++        let mlx_msg = mlx_rs::error::take_last_error_message().unwrap_or_default();
+         let msg = format!(
+             "gather_qmm failed: {mlx_msg} \
+              [x={:?}/{:?} w={:?}/{:?} scales={:?}/{:?} biases={:?}/{:?} \
+@@ -2491,9 +2466,7 @@ fn canonical_conv_preactivation_ffi(
+         unsafe { mlx_sys::mlx_vector_array_get(&raw mut output, outputs, 0) };
+         Ok(unsafe { Array::from_ptr(output) })
+     } else {
+-        let message = FFI_LAST_ERROR
+-            .with(|cell| cell.borrow_mut().take())
+-            .unwrap_or_default();
++        let message = mlx_rs::error::take_last_error_message().unwrap_or_default();
+         Err(Exception::custom(format!(
+             "canonical_conv_ordered failed: {message}"
+         )))
+@@ -3004,9 +2977,7 @@ pub(crate) fn gated_delta_forward(
+     };
+ 
+     let result = if status != 0 {
+-        let mlx_msg = FFI_LAST_ERROR
+-            .with(|cell| cell.borrow_mut().take())
+-            .unwrap_or_default();
++        let mlx_msg = mlx_rs::error::take_last_error_message().unwrap_or_default();
+         Err(Exception::custom(format!(
+             "gated_delta_kernel failed: {mlx_msg}"
+         )))
+@@ -3335,9 +3306,7 @@ pub(crate) fn gated_delta_kernel_ffi_with_tape(
+     };
+ 
+     let result = if status != 0 {
+-        let mlx_msg = FFI_LAST_ERROR
+-            .with(|cell| cell.borrow_mut().take())
+-            .unwrap_or_default();
++        let mlx_msg = mlx_rs::error::take_last_error_message().unwrap_or_default();
+         Err(Exception::custom(format!(
+             "gated_delta_tape_kernel failed: {mlx_msg}"
+         )))
+@@ -3572,9 +3541,7 @@ pub(crate) fn tape_replay_kernel_ffi(
+     };
+ 
+     let result = if status != 0 {
+-        let mlx_msg = FFI_LAST_ERROR
+-            .with(|cell| cell.borrow_mut().take())
+-            .unwrap_or_default();
++        let mlx_msg = mlx_rs::error::take_last_error_message().unwrap_or_default();
+         Err(Exception::custom(format!(
+             "tape_replay_kernel failed: {mlx_msg}"
+         )))
+@@ -4834,9 +4801,7 @@ pub(crate) fn qgemm_4bit(
+     };
+ 
+     let result = if status != 0 {
+-        let mlx_msg = FFI_LAST_ERROR
+-            .with(|cell| cell.borrow_mut().take())
+-            .unwrap_or_default();
++        let mlx_msg = mlx_rs::error::take_last_error_message().unwrap_or_default();
+         unsafe {
+             mlx_sys::mlx_array_free(n_scalar);
+         }
+@@ -4942,9 +4907,7 @@ pub(crate) fn qgemm_mxfp4_4bit(
+     };
+ 
+     let result = if status != 0 {
+-        let mlx_msg = FFI_LAST_ERROR
+-            .with(|cell| cell.borrow_mut().take())
+-            .unwrap_or_default();
++        let mlx_msg = mlx_rs::error::take_last_error_message().unwrap_or_default();
+         Err(Exception::custom(format!(
+             "qgemm_mxfp4_4bit failed: {mlx_msg}"
+         )))
+@@ -5078,9 +5041,7 @@ pub(crate) fn mxfp4_gate_up_silu_4bit(
+     };
+ 
+     let result = if status != 0 {
+-        let mlx_msg = FFI_LAST_ERROR
+-            .with(|cell| cell.borrow_mut().take())
+-            .unwrap_or_default();
++        let mlx_msg = mlx_rs::error::take_last_error_message().unwrap_or_default();
+         Err(Exception::custom(format!(
+             "mxfp4_gate_up_silu_4bit failed: {mlx_msg}"
+         )))
+@@ -5277,9 +5238,7 @@ pub(crate) fn qgemv_4bit(
+     };
+ 
+     let result = if status != 0 {
+-        let mlx_msg = FFI_LAST_ERROR
+-            .with(|cell| cell.borrow_mut().take())
+-            .unwrap_or_default();
++        let mlx_msg = mlx_rs::error::take_last_error_message().unwrap_or_default();
+         Err(Exception::custom(format!("qgemv_4bit failed: {mlx_msg}")))
+     } else {
+         let mut y_ptr = unsafe { mlx_sys::mlx_array_new() };
+diff --git a/crates/higgs-models/src/turboquant.rs crates/higgs-models/src/turboquant.rs
+index 6f64bd230..f51b91599 100644
+--- a/crates/higgs-models/src/turboquant.rs
++++ crates/higgs-models/src/turboquant.rs
+@@ -6,8 +6,7 @@
+     clippy::too_many_lines
+ )]
+ 
+-use std::cell::RefCell;
+-use std::ffi::{CStr, CString, c_char, c_void};
++use std::ffi::{CString, c_char};
+ use std::sync::OnceLock;
+ 
+ use mlx_rs::{Array, Dtype, Stream, error::Exception, ops};
+@@ -1119,29 +1118,8 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+ // Metal kernel plumbing.
+ // ---------------------------------------------------------------------------
+ 
+-// Per-thread FFI error capture avoids cross-contamination between threads.
+-thread_local! {
+-    static FFI_LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+-}
+-
+-#[allow(unsafe_code)]
+-unsafe extern "C" fn ffi_error_handler(msg: *const c_char, _data: *mut c_void) {
+-    let message = unsafe { CStr::from_ptr(msg) }
+-        .to_string_lossy()
+-        .into_owned();
+-    FFI_LAST_ERROR.with(|cell| {
+-        *cell.borrow_mut() = Some(message);
+-    });
+-}
+-
+ fn ensure_ffi_error_handler() {
+-    static REGISTERED: OnceLock<()> = OnceLock::new();
+-    REGISTERED.get_or_init(|| {
+-        #[allow(unsafe_code)]
+-        unsafe {
+-            mlx_sys::mlx_set_error_handler(Some(ffi_error_handler), std::ptr::null_mut(), None);
+-        }
+-    });
++    mlx_rs::error::init_error_handler();
+ }
+ 
+ struct CachedMetalKernel(mlx_sys::mlx_fast_metal_kernel);
+@@ -1425,9 +1403,7 @@ fn extract_single_output(
+     label: &str,
+ ) -> Result<Array, Exception> {
+     if status != 0 {
+-        let message = FFI_LAST_ERROR
+-            .with(|cell| cell.borrow_mut().take())
+-            .unwrap_or_default();
++        let message = mlx_rs::error::take_last_error_message().unwrap_or_default();
+         if message.is_empty() {
+             return Err(Exception::custom(format!("{label} kernel failed")));
+         }

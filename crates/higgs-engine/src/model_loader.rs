@@ -143,6 +143,9 @@ pub fn load_model<P: AsRef<Path>>(model_dir: P) -> Result<AnyModel, EngineError>
                 .map_err(EngineError::Model)?;
             Ok(AnyModel::Lfm3(model))
         }
+        "qwen4_moe" => Ok(AnyModel::Qwen4(higgs_models::qwen4::load(
+            &config.model_dir,
+        )?)),
         "inkling2" => {
             let model = higgs_models::inkling2::load_inkling2_model(&config.model_dir)
                 .map_err(EngineError::Model)?;
